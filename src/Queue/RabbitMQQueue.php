@@ -1,43 +1,38 @@
 <?php
 
-/*
- * This file is part of the jiannei/laravel-rabbitmq.
- *
- * (c) jiannei <longjian.huang@foxmail.com>
- *
- * This source file is subject to the MIT license that is bundled
- * with this source code in the file LICENSE.
- */
-
 namespace Jiannei\LaravelRabbitMQ\Queue;
 
 use Exception;
 use Illuminate\Contracts\Queue\Queue as QueueContract;
 use Illuminate\Queue\Queue;
 use Illuminate\Support\Arr;
+use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Str;
+use Jiannei\LaravelRabbitMQ\Queue\Connection\ConnectionFactory;
 use Jiannei\LaravelRabbitMQ\Queue\Jobs\RabbitMQJob;
 use PhpAmqpLib\Channel\AMQPChannel;
 use PhpAmqpLib\Connection\AbstractConnection;
 use PhpAmqpLib\Exception\AMQPChannelClosedException;
-use PhpAmqpLib\Exception\AMQPConnectionBlockedException;
 use PhpAmqpLib\Exception\AMQPConnectionClosedException;
+use PhpAmqpLib\Exception\AMQPIOException;
 use PhpAmqpLib\Exception\AMQPProtocolChannelException;
 use PhpAmqpLib\Exception\AMQPRuntimeException;
+use PhpAmqpLib\Exception\AMQPSocketException;
 use PhpAmqpLib\Exchange\AMQPExchangeType;
 use PhpAmqpLib\Message\AMQPMessage;
 use PhpAmqpLib\Wire\AMQPTable;
-use RuntimeException;
 use Throwable;
 
 class RabbitMQQueue extends Queue implements QueueContract
 {
-    /**
-     * The RabbitMQ connection instance.
-     *
-     * @var AbstractConnection|null
-     */
-    protected $connection = null;
+    /** @var array */
+    protected $connectionConfig;
+
+    /** @var AbstractConnection|null */
+    protected $connection;
+
+    /** @var AMQPChannel|null Dedicated to publisher confirms, separate from consumer deliveries. */
+    protected $confirmChannel;
 
     /**
      * The RabbitMQ channel instance.
@@ -45,6 +40,13 @@ class RabbitMQQueue extends Queue implements QueueContract
      * @var AMQPChannel|null
      */
     protected $channel = null;
+
+    /**
+     * The name of the default queue.
+     *
+     * @var string
+     */
+    protected $default;
 
     /**
      * List of already declared exchanges.
@@ -67,20 +69,18 @@ class RabbitMQQueue extends Queue implements QueueContract
      * @var RabbitMQJob|null
      */
     protected $currentJob = null;
-    /**
-     * Holds the Configuration.
-     *
-     * @var Config
-     */
+
+    /** @var QueueConfig */
     protected $config;
 
     /**
      * RabbitMQQueue constructor.
      */
-    public function __construct(Config $config, AbstractConnection $connection)
+    public function __construct(array $config, array $connection, $default = 'default')
     {
-        $this->config = $config;
-        $this->connection = $connection;
+        $this->config = QueueConfigFactory::make($config);
+        $this->connectionConfig = $connection;
+        $this->default = $default;
     }
 
     /**
@@ -92,7 +92,7 @@ class RabbitMQQueue extends Queue implements QueueContract
     {
         $queue = $this->getQueue($queue);
 
-        if (! $this->isQueueExists($queue)) {
+        if (!$this->isQueueExists($queue)) {
             return 0;
         }
 
@@ -121,15 +121,7 @@ class RabbitMQQueue extends Queue implements QueueContract
      */
     public function pushRaw($payload, $queue = null, array $options = [])
     {
-        [$destination, $exchange, $exchangeType, $attempts] = $this->publishProperties($queue, $options);
-
-        $this->declareDestination($destination, $exchange, $exchangeType);
-
-        [$message, $correlationId] = $this->createMessage($payload, $attempts);
-
-        $this->publishBasic($message, $exchange, $destination, true);
-
-        return $correlationId;
+        return $this->publishRaw($payload, $queue, $options);
     }
 
     /**
@@ -151,30 +143,28 @@ class RabbitMQQueue extends Queue implements QueueContract
      */
     public function laterRaw($delay, string $payload, $queue = null, int $attempts = 0)
     {
-        $ttl = $this->secondsUntil($delay) * 1000;
+        return $this->publishRaw($payload, $queue, ['attempts' => $attempts], $this->secondsUntil($delay) * 1000);
+    }
 
-        // default options
-        $options = ['delay' => $delay, 'attempts' => $attempts];
+    private function publishRaw($payload, $queue, array $options, int $ttl = 0)
+    {
+        $queue = $this->getQueue($queue);
+        [$destination, $exchange, $type, $attempts] = $this->publishProperties($queue, $options);
+        [$message, $id] = $this->createMessage($payload, $attempts);
 
-        // When no ttl just publish a new message to the exchange or queue
-        if ($ttl <= 0) {
-            return $this->pushRaw($payload, $queue, $options);
-        }
+        $this->publishWithRetry(function (AMQPChannel $channel) use ($destination, $exchange, $type, $queue, $ttl, $message) {
+            $this->declareDestination($destination, $exchange, $type);
 
-        // Create a main queue to handle delayed messages
-        [$mainDestination, $exchange, $exchangeType, $attempts] = $this->publishProperties($queue, $options);
-        $this->declareDestination($mainDestination, $exchange, $exchangeType);
+            if ($ttl > 0) {
+                $delayQueue = $queue.'.delay.'.$ttl;
+                $this->declareQueue($delayQueue, true, false, $this->getDelayQueueArguments($queue, $ttl));
+                $channel->basic_publish($message, '', $delayQueue, true);
+            } else {
+                $channel->basic_publish($message, $exchange, $destination, true);
+            }
+        }, compact('id', 'queue', 'exchange', 'destination'), $attempts === 0);
 
-        $destination = $this->getQueue($queue).'.delay.'.$ttl;
-
-        $this->declareQueue($destination, true, false, $this->getDelayQueueArguments($this->getQueue($queue), $ttl));
-
-        [$message, $correlationId] = $this->createMessage($payload, $attempts);
-
-        // Publish directly on the delayQueue, no need to publish through an exchange.
-        $this->publishBasic($message, null, $destination, true);
-
-        return $correlationId;
+        return $id;
     }
 
     /**
@@ -184,19 +174,30 @@ class RabbitMQQueue extends Queue implements QueueContract
      */
     public function bulk($jobs, $data = '', $queue = null): void
     {
-        $this->publishBatch($jobs, $data, $queue);
-    }
-
-    /**
-     * @throws AMQPProtocolChannelException
-     */
-    protected function publishBatch($jobs, $data = '', $queue = null): void
-    {
+        // Materialize the payloads once, including for generators that cannot be rewound.
+        $messages = [];
         foreach ($jobs as $job) {
-            $this->bulkRaw($this->createPayload($job, $queue, $data), $queue, ['job' => $job]);
+            [$message] = $this->createMessage($this->createPayload($job, $queue, $data));
+            $messages[] = $message;
+        }
+        if (! $messages) {
+            return;
         }
 
-        $this->batchPublish();
+        [$destination, $exchange, $type] = $this->publishProperties($queue);
+        $this->publishWithRetry(function (AMQPChannel $channel) use ($messages, $destination, $exchange, $type) {
+            $this->declareDestination($destination, $exchange, $type);
+            try {
+                foreach ($messages as $message) {
+                    $channel->batch_basic_publish($message, $exchange, $destination, true);
+                }
+                $channel->publish_batch();
+            } catch (Throwable $exception) {
+                // php-amqplib only clears the outgoing batch after a successful write.
+                $this->discardChannel($channel);
+                throw $exception;
+            }
+        }, ['count' => count($messages), 'exchange' => $exchange, 'destination' => $destination]);
     }
 
     /**
@@ -265,12 +266,12 @@ class RabbitMQQueue extends Queue implements QueueContract
     }
 
     /**
-     * @throws RuntimeException
+     * @throws Exception
      */
     public function getConnection(): AbstractConnection
     {
-        if (! $this->connection) {
-            throw new RuntimeException('Queue has no AMQPConnection set.');
+        if ($this->connection === null) {
+            $this->connection = ConnectionFactory::make($this->connectionConfig);
         }
 
         return $this->connection;
@@ -287,7 +288,7 @@ class RabbitMQQueue extends Queue implements QueueContract
         $job = $this->getConfig()->getAbstractJob();
 
         throw_if(
-            ! is_a($job, RabbitMQJob::class, true),
+            !is_a($job, RabbitMQJob::class, true),
             Exception::class,
             sprintf('Class %s must extend: %s', $job, RabbitMQJob::class)
         );
@@ -300,7 +301,7 @@ class RabbitMQQueue extends Queue implements QueueContract
      */
     public function getQueue($queue = null): string
     {
-        return $queue ?: $this->getConfig()->getQueue();
+        return $queue === null || $queue === '' ? $this->default : $queue;
     }
 
     /**
@@ -355,7 +356,7 @@ class RabbitMQQueue extends Queue implements QueueContract
             $durable,
             $autoDelete,
             false,
-            true,
+            false, // The publisher-confirm channel must see the exchange before publishing.
             new AMQPTable($arguments)
         );
     }
@@ -368,7 +369,7 @@ class RabbitMQQueue extends Queue implements QueueContract
      */
     public function deleteExchange(string $name, bool $unused = false): void
     {
-        if (! $this->isExchangeExists($name)) {
+        if (!$this->isExchangeExists($name)) {
             return;
         }
 
@@ -446,7 +447,7 @@ class RabbitMQQueue extends Queue implements QueueContract
      */
     public function deleteQueue(string $name, bool $if_unused = false, bool $if_empty = false): void
     {
-        if (! $this->isQueueExists($name)) {
+        if (!$this->isQueueExists($name)) {
             return;
         }
 
@@ -488,7 +489,9 @@ class RabbitMQQueue extends Queue implements QueueContract
      */
     public function ack(RabbitMQJob $job): void
     {
-        $this->getChannel()->basic_ack($job->getRabbitMQMessage()->getDeliveryTag());
+        if ($this->canRespond($job)) {
+            $job->getRabbitMQMessage()->ack();
+        }
     }
 
     /**
@@ -496,7 +499,22 @@ class RabbitMQQueue extends Queue implements QueueContract
      */
     public function reject(RabbitMQJob $job, bool $requeue = false): void
     {
-        $this->getChannel()->basic_reject($job->getRabbitMQMessage()->getDeliveryTag(), $requeue);
+        if ($this->canRespond($job)) {
+            $job->getRabbitMQMessage()->reject($requeue);
+        }
+    }
+
+    public function canRespond(RabbitMQJob $job): bool
+    {
+        $channel = $job->getRabbitMQMessage()->getChannel();
+        if ($channel && $channel->is_open() && ! $channel->closeIfDisconnected()) {
+            return true;
+        }
+
+        // RabbitMQ requeues unacknowledged deliveries when their original channel closes.
+        Log::warning('RabbitMQ delivery channel closed before settlement.', ['id' => $job->getJobId()]);
+
+        return false;
     }
 
     /**
@@ -549,16 +567,8 @@ class RabbitMQQueue extends Queue implements QueueContract
     protected function createPayloadArray($job, $queue, $data = ''): array
     {
         return array_merge(parent::createPayloadArray($job, $queue, $data), [
-            'id' => $this->getRandomId(),
+            'id' => Str::random(32),
         ]);
-    }
-
-    /**
-     * Get a random ID string.
-     */
-    protected function getRandomId(): string
-    {
-        return Str::uuid();
     }
 
     /**
@@ -569,14 +579,20 @@ class RabbitMQQueue extends Queue implements QueueContract
      */
     public function close(): void
     {
-        if (isset($this->currentJob) && ! $this->currentJob->isDeletedOrReleased()) {
-            $this->reject($this->currentJob, true);
+        if ($this->connection === null) {
+            return;
         }
 
         try {
-            $this->getConnection()->close();
-        } catch (\ErrorException $exception) {
-            // Ignore the exception
+            if ($this->currentJob && ! $this->currentJob->isDeletedOrReleased() && ! $this->currentJob->hasFailed()) {
+                $this->reject($this->currentJob, true);
+            }
+        } finally {
+            $connection = $this->connection;
+            $this->connection = null;
+            $this->currentJob = null;
+            $this->resetChannels();
+            $connection->close();
         }
     }
 
@@ -591,8 +607,8 @@ class RabbitMQQueue extends Queue implements QueueContract
         // Messages with a priority which is higher than the queue's maximum, are treated as if they were
         // published with the maximum priority.
         // Quorum queues does not support priority.
-        if ($this->getConfig()->isPrioritizeDelayed() && ! $this->getConfig()->isQuorum()) {
-            $arguments['x-max-priority'] = $this->getConfig()->getQueueMaxPriority();
+        if ($this->getConfig()->isPrioritizeDelayed() && !$this->getConfig()->isQuorum()) {
+            $arguments['x-max-priority'] = $this->getConfig()->getMaxPriority();
         }
 
         if ($this->getConfig()->isRerouteFailed()) {
@@ -688,7 +704,7 @@ class RabbitMQQueue extends Queue implements QueueContract
     protected function declareDestination(string $destination, ?string $exchange = null, string $exchangeType = AMQPExchangeType::DIRECT): void
     {
         // When an exchange is provided and no exchange is present in RabbitMQ, create an exchange.
-        if ($exchange && ! $this->isExchangeExists($exchange)) {
+        if ($exchange && !$this->isExchangeExists($exchange)) {
             $this->declareExchange($exchange, $exchangeType);
         }
 
@@ -721,29 +737,66 @@ class RabbitMQQueue extends Queue implements QueueContract
         return [$destination, $exchange, $exchangeType, $attempts];
     }
 
-    protected function getConfig(): Config
+    protected function getConfig(): QueueConfig
     {
         return $this->config;
     }
 
-    /**
-     * @throws AMQPChannelClosedException
-     * @throws AMQPConnectionClosedException
-     * @throws AMQPConnectionBlockedException
-     */
-    protected function publishBasic($msg, $exchange = '', $destination = '', $mandatory = false, $immediate = false, $ticket = null): void
+    private function publishWithRetry(callable $publish, array $context, bool $allowRetry = true): void
     {
-        $this->getChannel()->basic_publish(...func_get_args());
+        try {
+            $publish($this->getPublishChannel());
+        } catch (AMQPConnectionClosedException | AMQPChannelClosedException | AMQPIOException | AMQPSocketException $exception) {
+            // On release, reconnecting would requeue the original delivery as well as its replacement.
+            if (! $allowRetry) {
+                throw $exception;
+            }
+
+            Log::warning('RabbitMQ publish interrupted; retrying once.', $context + ['exception' => get_class($exception)]);
+            $this->reconnect();
+            $publish($this->getPublishChannel());
+        }
+
+        // Once written, a missing confirmation is ambiguous. Never replay the batch on a lost ACK.
+        if ($this->confirmChannel !== null) {
+            try {
+                $this->confirmChannel->wait_for_pending_acks_returns($this->config->getPublishConfirmTimeout());
+            } catch (Throwable $exception) {
+                $this->discardChannel($this->confirmChannel);
+                throw $exception;
+            }
+        }
     }
 
-    protected function batchPublish(): void
+    private function getPublishChannel(): AMQPChannel
     {
-        $this->getChannel()->publish_batch();
+        if ($this->config->getPublishConfirmTimeout() === 0.0) {
+            return $this->getChannel();
+        }
+
+        if (! $this->confirmChannel || ! $this->confirmChannel->is_open()) {
+            $channel = $this->createChannel();
+            try {
+                $channel->confirm_select();
+            } catch (Throwable $exception) {
+                $this->discardChannel($channel);
+                throw $exception;
+            }
+            $channel->set_nack_handler(static function () {
+                throw new AMQPRuntimeException('RabbitMQ rejected a published message.');
+            });
+            $channel->set_return_listener(static function ($code) {
+                throw new AMQPRuntimeException('RabbitMQ returned an unroutable message.', $code);
+            });
+            $this->confirmChannel = $channel;
+        }
+
+        return $this->confirmChannel;
     }
 
     public function getChannel($forceNew = false): AMQPChannel
     {
-        if (! $this->channel || $forceNew) {
+        if (! $this->channel || $forceNew || ! $this->channel->is_open()) {
             $this->channel = $this->createChannel();
         }
 
@@ -753,5 +806,45 @@ class RabbitMQQueue extends Queue implements QueueContract
     protected function createChannel(): AMQPChannel
     {
         return $this->getConnection()->channel();
+    }
+
+    /**
+     * @throws Exception
+     */
+    protected function reconnect(): void
+    {
+        if ($this->channel) {
+            $this->channel->closeIfDisconnected();
+        }
+        $this->resetChannels();
+        if ($this->connection !== null) {
+            $this->connection->reconnect();
+        }
+    }
+
+    private function discardChannel(AMQPChannel $channel): void
+    {
+        if ($channel === $this->confirmChannel) {
+            $this->confirmChannel = null;
+        }
+        if ($channel === $this->channel) {
+            $this->channel = null;
+        }
+
+        try {
+            if ($channel->is_open() && ! $channel->closeIfDisconnected()) {
+                $channel->close();
+            }
+        } catch (Exception $exception) {
+            // Preserve the original publish or confirmation failure.
+            Log::warning('RabbitMQ channel cleanup failed.', ['exception' => get_class($exception)]);
+        }
+    }
+
+    private function resetChannels(): void
+    {
+        $this->channel = null;
+        $this->confirmChannel = null;
+        $this->exchanges = $this->queues = $this->boundQueues = [];
     }
 }

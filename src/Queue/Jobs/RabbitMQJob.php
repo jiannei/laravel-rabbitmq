@@ -1,14 +1,5 @@
 <?php
 
-/*
- * This file is part of the jiannei/laravel-rabbitmq.
- *
- * (c) jiannei <longjian.huang@foxmail.com>
- *
- * This source file is subject to the MIT license that is bundled
- * with this source code in the file LICENSE.
- */
-
 namespace Jiannei\LaravelRabbitMQ\Queue\Jobs;
 
 use Illuminate\Container\Container;
@@ -19,6 +10,7 @@ use Jiannei\LaravelRabbitMQ\Queue\RabbitMQQueue;
 use PhpAmqpLib\Exception\AMQPProtocolChannelException;
 use PhpAmqpLib\Message\AMQPMessage;
 use PhpAmqpLib\Wire\AMQPTable;
+use Throwable;
 
 class RabbitMQJob extends Job implements JobContract
 {
@@ -79,7 +71,7 @@ class RabbitMQJob extends Job implements JobContract
      */
     public function attempts(): int
     {
-        if (! $data = $this->getRabbitMQMessageHeaders()) {
+        if (!$data = $this->getRabbitMQMessageHeaders()) {
             return 1;
         }
 
@@ -93,12 +85,11 @@ class RabbitMQJob extends Job implements JobContract
      */
     public function markAsFailed(): void
     {
-        parent::markAsFailed();
+        if (! $this->hasFailed() && ! $this->isDeletedOrReleased()) {
+            $this->rabbitmq->reject($this);
+        }
 
-        // We must tel rabbitMQ this Job is failed
-        // The message must be rejected when the Job marked as failed, in case rabbitMQ wants to do some extra magic.
-        // like: Death lettering the message to an other exchange/routing-key.
-        $this->rabbitmq->reject($this);
+        parent::markAsFailed();
     }
 
     /**
@@ -106,11 +97,13 @@ class RabbitMQJob extends Job implements JobContract
      */
     public function delete(): void
     {
+        if ($this->isDeletedOrReleased()) {
+            return;
+        }
+
         parent::delete();
 
-        // When delete is called and the Job was not failed, the message must be acknowledged.
-        // This is because this is a controlled call by a developer. So the message was handled correct.
-        if (! $this->failed) {
+        if (! $this->hasFailed()) {
             $this->rabbitmq->ack($this);
         }
     }
@@ -124,14 +117,23 @@ class RabbitMQJob extends Job implements JobContract
      */
     public function release($delay = 0): void
     {
-        parent::release();
+        if ($this->hasFailed() || $this->isDeletedOrReleased()) {
+            return;
+        }
 
-        // Always create a new message when this Job is released
-        $this->rabbitmq->laterRaw($delay, $this->message->getBody(), $this->queue, $this->attempts());
+        parent::release($delay);
+        if (! $this->rabbitmq->canRespond($this)) {
+            return;
+        }
 
-        // Releasing a Job means the message was failed to process.
-        // Because this Job message is always recreated and pushed as new message, this Job message is correctly handled.
-        // We must tell rabbitMQ this job message can be removed by acknowledging the message.
+        try {
+            $this->rabbitmq->laterRaw($delay, $this->message->getBody(), $this->queue, $this->attempts());
+        } catch (Throwable $exception) {
+            // Do not leave a delivery occupying a prefetch slot when republishing fails.
+            $this->rabbitmq->reject($this, true);
+            throw $exception;
+        }
+
         $this->rabbitmq->ack($this);
     }
 
@@ -157,7 +159,7 @@ class RabbitMQJob extends Job implements JobContract
     protected function getRabbitMQMessageHeaders(): ?array
     {
         /** @var AMQPTable|null $headers */
-        if (! $headers = Arr::get($this->message->get_properties(), 'application_headers')) {
+        if (!$headers = Arr::get($this->message->get_properties(), 'application_headers')) {
             return null;
         }
 

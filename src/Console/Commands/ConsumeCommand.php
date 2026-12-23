@@ -1,73 +1,55 @@
 <?php
 
-/*
- * This file is part of the jiannei/laravel-rabbitmq.
- *
- * (c) jiannei <longjian.huang@foxmail.com>
- *
- * This source file is subject to the MIT license that is bundled
- * with this source code in the file LICENSE.
- */
-
 namespace Jiannei\LaravelRabbitMQ\Console\Commands;
 
 use Illuminate\Queue\Console\WorkCommand;
-use Illuminate\Support\Str;
-use Jiannei\LaravelRabbitMQ\Queue\Consumer;
+use Jiannei\LaravelRabbitMQ\Queue\WorkerOptions;
 
 class ConsumeCommand extends WorkCommand
 {
     protected $signature = 'rabbitmq:consume
-                            {connection? : The name of the queue connection to work}
-                            {--name=default : The name of the consumer}
-                            {--queue= : The name of the queue to work. Please notice that there is no support for multiple queues}
+                            {connection=rabbitmq : The name of the queue connection to work}
+                            {--queue= : The names of the queues to work}
+                            {--daemon : Run the worker in daemon mode (Deprecated)}
                             {--once : Only process the next job on the queue}
                             {--stop-when-empty : Stop when the queue is empty}
-                            {--delay=0 : The number of seconds to delay failed jobs (Deprecated)}
-                            {--backoff=0 : The number of seconds to wait before retrying a job that encountered an uncaught exception}
-                            {--max-jobs=0 : The number of jobs to process before stopping}
-                            {--max-time=0 : The maximum number of seconds the worker should run}
+                            {--delay=0 : The number of seconds to delay failed jobs}
                             {--force : Force the worker to run even in maintenance mode}
                             {--memory=128 : The memory limit in megabytes}
                             {--sleep=3 : Number of seconds to sleep when no job is available}
                             {--timeout=60 : The number of seconds a child process can run}
                             {--tries=1 : Number of times to attempt a job before logging it failed}
-                            {--rest=0 : Number of seconds to rest between jobs}
 
-                            {--max-priority=}
-                            {--consumer-tag}
+                            {--consumer-tag= : Consumer tag or prefix for multiple queues}
                             {--prefetch-size=0}
-                            {--prefetch-count=1000}
+                            {--prefetch-count=10 : Maximum unacknowledged messages per queue (0 for unlimited)}
+                            {--x-priority= : Consumer priority}
                            ';
 
     protected $description = 'Consume messages';
 
-    public function handle(): void
+    protected function getQueue($connection)
     {
-        /** @var Consumer $consumer */
-        $consumer = $this->worker;
+        // Laravel 6's fallback also treats the queue name "0" as empty.
+        $queue = $this->option('queue');
 
-        $consumer->setContainer($this->laravel);
-        $consumer->setConsumerTag($this->consumerTag());
-        $consumer->setMaxPriority((int) $this->option('max-priority'));
-        $consumer->setPrefetchSize((int) $this->option('prefetch-size'));
-        $consumer->setPrefetchCount((int) $this->option('prefetch-count'));
-
-        parent::handle();
+        return $queue !== null && $queue !== '' ? $queue : parent::getQueue($connection);
     }
 
-    protected function consumerTag(): string
+    protected function gatherWorkerOptions(): WorkerOptions
     {
-        if ($consumerTag = $this->option('consumer-tag')) {
-            return $consumerTag;
-        }
-
-        $consumerTag = implode('_', [
-            Str::slug(config('app.name', 'laravel')),
-            Str::slug($this->option('name')),
-            md5(serialize($this->options()).Str::random(16).getmypid()),
-        ]);
-
-        return Str::substr($consumerTag, 0, 255);
+        return new WorkerOptions(
+            $this->option('delay'),
+            $this->option('memory'),
+            $this->option('timeout'),
+            $this->option('sleep'),
+            $this->option('tries'),
+            $this->option('force'),
+            $this->option('consumer-tag'),
+            $this->option('stop-when-empty'),
+            $this->option('prefetch-size'),
+            $this->option('prefetch-count'),
+            $this->option('x-priority')
+        );
     }
 }

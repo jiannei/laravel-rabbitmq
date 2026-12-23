@@ -1,14 +1,5 @@
 <?php
 
-/*
- * This file is part of the jiannei/laravel-rabbitmq.
- *
- * (c) jiannei <longjian.huang@foxmail.com>
- *
- * This source file is subject to the MIT license that is bundled
- * with this source code in the file LICENSE.
- */
-
 namespace Jiannei\LaravelRabbitMQ\Console\Commands;
 
 use Exception;
@@ -20,7 +11,7 @@ class QueueDeclareCommand extends Command
     protected $signature = 'rabbitmq:queue-declare
                            {name : The name of the queue to declare}
                            {connection=rabbitmq : The name of the queue connection to use}
-                           {--max-priority}
+                           {--max-priority=0}
                            {--durable=1}
                            {--auto-delete=0}
                            {--quorum=0}';

@@ -1,72 +1,32 @@
 <?php
 
-/*
- * This file is part of the jiannei/laravel-rabbitmq.
- *
- * (c) jiannei <longjian.huang@foxmail.com>
- *
- * This source file is subject to the MIT license that is bundled
- * with this source code in the file LICENSE.
- */
-
 namespace Jiannei\LaravelRabbitMQ\Queue;
 
 use Exception;
 use Illuminate\Container\Container;
 use Illuminate\Queue\Worker;
-use Illuminate\Queue\WorkerOptions;
+use Illuminate\Queue\WorkerOptions as LaravelWorkerOptions;
+use Illuminate\Support\Str;
 use PhpAmqpLib\Channel\AMQPChannel;
+use PhpAmqpLib\Exception\AMQPBasicCancelException;
 use PhpAmqpLib\Exception\AMQPRuntimeException;
 use PhpAmqpLib\Message\AMQPMessage;
 use Throwable;
 
 class Consumer extends Worker
 {
-    /** @var Container */
-    protected $container;
-
-    /** @var string */
-    protected $consumerTag;
-
-    /** @var int */
-    protected $prefetchSize;
-
-    /** @var int */
-    protected $maxPriority;
-
-    /** @var int */
-    protected $prefetchCount;
+    const EXIT_SUCCESS = 0;
+    const EXIT_ERROR = 1;
+    const EXIT_MEMORY_LIMIT = 12;
 
     /** @var AMQPChannel */
     protected $channel;
 
+    /** @var array */
+    protected $consumerTags = [];
+
     /** @var object|null */
     protected $currentJob;
-
-    public function setContainer(Container $value): void
-    {
-        $this->container = $value;
-    }
-
-    public function setConsumerTag(string $value): void
-    {
-        $this->consumerTag = $value;
-    }
-
-    public function setMaxPriority(int $value): void
-    {
-        $this->maxPriority = $value;
-    }
-
-    public function setPrefetchSize(int $value): void
-    {
-        $this->prefetchSize = $value;
-    }
-
-    public function setPrefetchCount(int $value): void
-    {
-        $this->prefetchCount = $value;
-    }
 
     /**
      * Listen to the given queue in a loop.
@@ -78,138 +38,149 @@ class Consumer extends Worker
      *
      * @throws Throwable
      */
-    public function daemon($connectionName, $queue, WorkerOptions $options): int
+    public function daemon($connectionName, $queue, LaravelWorkerOptions $options): int
     {
+        $queues = array_map('trim', explode(',', (string) $queue));
+        $queues = array_unique(array_filter($queues, 'strlen'));
+        if (! $queues) {
+            return self::EXIT_SUCCESS;
+        }
         if ($this->supportsAsyncSignals()) {
             $this->listenForSignals();
         }
 
         $lastRestart = $this->getTimestampOfLastQueueRestart();
 
-        [$startTime, $jobsProcessed] = [hrtime(true) / 1e9, 0];
-
         /** @var RabbitMQQueue $connection */
         $connection = $this->manager->connection($connectionName);
 
+        $this->consumerTags = [];
         $this->channel = $connection->getChannel();
-
-        $this->channel->basic_qos(
-            $this->prefetchSize,
-            $this->prefetchCount,
-            false
-        );
+        $this->channel->basic_qos($options->prefetchSize, $options->prefetchCount, false);
 
         $jobClass = $connection->getJobClass();
+        $baseTag = $options->consumerTag ?? $this->getConsumerTag();
+
         $arguments = [];
-        if ($this->maxPriority) {
-            $arguments['priority'] = ['I', $this->maxPriority];
+        if ($options->xPriority !== null) {
+            $arguments['x-priority'] = ['I', $options->xPriority];
         }
 
-        $this->channel->basic_consume(
-            $queue,
-            $this->consumerTag,
-            false,
-            false,
-            false,
-            false,
-            function (AMQPMessage $message) use ($connection, $options, $connectionName, $queue, $jobClass, &$jobsProcessed): void {
-                $job = new $jobClass(
-                    $this->container,
-                    $connection,
-                    $message,
-                    $connectionName,
-                    $queue
-                );
+        foreach ($queues as $queueName) {
+            $consumerTag = count($queues) > 1 ? $baseTag.'_'.$queueName : $baseTag;
+            if (strlen($consumerTag) > 255) {
+                // AMQP shortstr is byte-limited; don't truncate away the queue's identity.
+                $suffix = '_'.md5($consumerTag);
+                $consumerTag = mb_strcut($consumerTag, 0, 255 - strlen($suffix), 'UTF-8').$suffix;
+            }
 
-                $this->currentJob = $job;
+            $this->consumerTags[] = $this->channel->basic_consume(
+                $queueName,
+                $consumerTag,
+                false,
+                false,
+                false,
+                false,
+                function (AMQPMessage $message) use ($connection, $options, $connectionName, $queueName, $jobClass): void {
+                    $job = new $jobClass(
+                        Container::getInstance(),
+                        $connection,
+                        $message,
+                        $connectionName,
+                        $queueName
+                    );
 
-                if ($this->supportsAsyncSignals()) {
-                    $this->registerTimeoutHandler($job, $options);
-                }
+                    $this->currentJob = $job;
 
-                $jobsProcessed++;
+                    if ($this->supportsAsyncSignals()) {
+                        $this->registerTimeoutHandler($job, $options);
+                    }
 
-                $this->runJob($job, $connectionName, $options);
+                    $this->runJob($job, $connectionName, $options);
 
-                if ($this->supportsAsyncSignals()) {
-                    $this->resetTimeoutHandler();
-                }
-            },
-            null,
-            $arguments
-        );
+                    if ($this->supportsAsyncSignals()) {
+                        $this->resetTimeoutHandler();
+                    }
+                },
+                null,
+                $arguments
+            );
+        }
 
-        while ($this->channel->is_consuming()) {
-            // Before reserving any jobs, we will make sure this queue is not paused and
-            // if it is we will just pause this worker for a given amount of time and
-            // make sure we do not need to kill this worker process off completely.
+        while ($this->channel->is_open() && $this->channel->is_consuming()) {
             if (! $this->daemonShouldRun($options, $connectionName, $queue)) {
                 $this->pauseWorker($options, $lastRestart);
 
                 continue;
             }
 
-            // If the daemon should run (not in maintenance mode, etc.), then we can wait for a job.
             try {
-                $this->channel->wait(null, true, (int) $options->timeout);
-            } catch (AMQPRuntimeException $exception) {
+                $this->channel->wait(null, true, $options->timeout);
+            } catch (AMQPBasicCancelException|AMQPRuntimeException $exception) {
                 $this->exceptions->report($exception);
 
-                $this->kill(self::EXIT_ERROR, $options);
-            } catch (Exception|Throwable $exception) {
+                $this->kill(self::EXIT_ERROR);
+            } catch (Exception $exception) {
                 $this->exceptions->report($exception);
 
                 $this->stopWorkerIfLostConnection($exception);
             }
 
-            // If no job is got off the queue, we will need to sleep the worker.
+            // A publish during the job may have reconnected and closed this channel.
+            if (! $this->channel->is_open()) {
+                break;
+            }
+
             if ($this->currentJob === null) {
                 $this->sleep($options->sleep);
             }
 
-            // Finally, we will check to see if we have exceeded our memory limits or if
-            // the queue should restart based on other indications. If so, we'll stop
-            // this worker and let whatever is "monitoring" it restart the process.
-            $status = $this->stopIfNecessary(
-                $options,
-                $lastRestart,
-                $startTime,
-                $jobsProcessed,
-                $this->currentJob
-            );
-
-            if (! is_null($status)) {
-                return $this->stop($status, $options);
-            }
-
+            $this->stopIfNecessary($options, $lastRestart, $this->currentJob);
             $this->currentJob = null;
         }
-    }
 
-    /**
-     * Determine if the daemon should process on this iteration.
-     *
-     * @param  string  $connectionName
-     * @param  string  $queue
-     */
-    protected function daemonShouldRun(WorkerOptions $options, $connectionName, $queue): bool
-    {
-        return ! ((($this->isDownForMaintenance)() && ! $options->force) || $this->paused);
+        if (! $this->channel->is_open()) {
+            $this->stop(self::EXIT_ERROR);
+        }
+
+        $this->consumerTags = [];
+
+        return self::EXIT_SUCCESS;
     }
 
     /**
      * Stop listening and bail out of the script.
      *
      * @param  int  $status
-     * @param  WorkerOptions|null  $options
-     * @return int
+     * @return void
      */
-    public function stop($status = 0, $options = null): int
+    public function stop($status = 0)
     {
-        // Tell the server you are going to stop consuming.
-        // It will finish up the last message and not send you anymore.
-        $this->channel->basic_cancel($this->consumerTag, false, true);
+        $this->cancelConsumers();
 
-        return parent::stop($status, $options);
+        parent::stop($status);
+    }
+
+    protected function cancelConsumers(): void
+    {
+        foreach ($this->consumerTags as $consumerTag) {
+            if (! $this->channel->is_open() || ! $this->channel->is_consuming()) {
+                break;
+            }
+
+            try {
+                $this->channel->basic_cancel($consumerTag, false, true);
+            } catch (AMQPRuntimeException $exception) {
+                $this->exceptions->report($exception);
+                break;
+            }
+        }
+
+        $this->consumerTags = [];
+    }
+
+    protected function getConsumerTag(): string
+    {
+        return Str::slug(config('app.name', 'laravel')).'_'.md5(Str::random().getmypid());
     }
 }

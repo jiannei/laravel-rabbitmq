@@ -1,29 +1,21 @@
 <?php
 
-/*
- * This file is part of the jiannei/laravel-rabbitmq.
- *
- * (c) jiannei <longjian.huang@foxmail.com>
- *
- * This source file is subject to the MIT license that is bundled
- * with this source code in the file LICENSE.
- */
-
 namespace Jiannei\LaravelRabbitMQ\Queue;
 
+use InvalidArgumentException;
 use Jiannei\LaravelRabbitMQ\Queue\Jobs\RabbitMQJob;
 
-class Config
+class QueueConfig
 {
-    protected $queue = 'default';
-
     protected $dispatchAfterCommit = false;
 
     protected $abstractJob = RabbitMQJob::class;
 
     protected $prioritizeDelayed = false;
 
-    protected $queueMaxPriority = 2;
+    protected $maxPriority = 2;
+
+    protected $publishConfirmTimeout = 0.0;
 
     protected $exchange = '';
 
@@ -39,26 +31,6 @@ class Config
 
     protected $quorum = false;
 
-    protected $options = [];
-
-    /**
-     * Holds the default queue name.
-     *
-     * When no queue name is provided by laravel queue / workers via the QueueApi method's,
-     * this value is used to publish messages.
-     */
-    public function getQueue(): string
-    {
-        return $this->queue;
-    }
-
-    public function setQueue(string $queue): Config
-    {
-        $this->queue = $queue;
-
-        return $this;
-    }
-
     /**
      * Returns &true; as indication that jobs should be dispatched after all database transactions
      * have been committed.
@@ -68,7 +40,7 @@ class Config
         return $this->dispatchAfterCommit;
     }
 
-    public function setDispatchAfterCommit($dispatchAfterCommit): Config
+    public function setDispatchAfterCommit($dispatchAfterCommit): QueueConfig
     {
         $this->dispatchAfterCommit = $this->toBoolean($dispatchAfterCommit);
 
@@ -83,7 +55,7 @@ class Config
         return $this->abstractJob;
     }
 
-    public function setAbstractJob(string $abstract): Config
+    public function setAbstractJob(string $abstract): QueueConfig
     {
         $this->abstractJob = $abstract;
 
@@ -108,7 +80,7 @@ class Config
         return $this->prioritizeDelayed;
     }
 
-    public function setPrioritizeDelayed($prioritizeDelayed): Config
+    public function setPrioritizeDelayed($prioritizeDelayed): QueueConfig
     {
         $this->prioritizeDelayed = $this->toBoolean($prioritizeDelayed);
 
@@ -122,16 +94,32 @@ class Config
      *
      * @see https://www.rabbitmq.com/priority.html
      */
-    public function getQueueMaxPriority(): int
+    public function getMaxPriority(): int
     {
-        return $this->queueMaxPriority;
+        return $this->maxPriority;
     }
 
-    public function setQueueMaxPriority($queueMaxPriority): Config
+    public function setMaxPriority($maxPriority): QueueConfig
     {
-        if (is_numeric($queueMaxPriority) && intval($queueMaxPriority) > 1) {
-            $this->queueMaxPriority = (int) $queueMaxPriority;
+        if (is_numeric($maxPriority) && intval($maxPriority) > 1) {
+            $this->maxPriority = (int) $maxPriority;
         }
+
+        return $this;
+    }
+
+    public function getPublishConfirmTimeout(): float
+    {
+        return $this->publishConfirmTimeout;
+    }
+
+    public function setPublishConfirmTimeout($timeout): QueueConfig
+    {
+        if (! is_numeric($timeout) || $timeout < 0 || ! is_finite((float) $timeout)) {
+            throw new InvalidArgumentException('publish_confirm_timeout must be a non-negative number of seconds.');
+        }
+
+        $this->publishConfirmTimeout = (float) $timeout;
 
         return $this;
     }
@@ -149,7 +137,7 @@ class Config
         return $this->exchange;
     }
 
-    public function setExchange(string $exchange): Config
+    public function setExchange(string $exchange): QueueConfig
     {
         $this->exchange = $exchange;
 
@@ -169,7 +157,7 @@ class Config
         return $this->exchangeType;
     }
 
-    public function setExchangeType(string $exchangeType): Config
+    public function setExchangeType(string $exchangeType): QueueConfig
     {
         $this->exchangeType = $exchangeType;
 
@@ -187,7 +175,7 @@ class Config
         return $this->exchangeRoutingKey;
     }
 
-    public function setExchangeRoutingKey(string $exchangeRoutingKey): Config
+    public function setExchangeRoutingKey(string $exchangeRoutingKey): QueueConfig
     {
         $this->exchangeRoutingKey = $exchangeRoutingKey;
 
@@ -202,7 +190,7 @@ class Config
         return $this->rerouteFailed;
     }
 
-    public function setRerouteFailed($rerouteFailed): Config
+    public function setRerouteFailed($rerouteFailed): QueueConfig
     {
         $this->rerouteFailed = $this->toBoolean($rerouteFailed);
 
@@ -218,7 +206,7 @@ class Config
         return $this->failedExchange;
     }
 
-    public function setFailedExchange(string $failedExchange): Config
+    public function setFailedExchange(string $failedExchange): QueueConfig
     {
         $this->failedExchange = $failedExchange;
 
@@ -234,7 +222,7 @@ class Config
         return $this->failedRoutingKey;
     }
 
-    public function setFailedRoutingKey(string $failedRoutingKey): Config
+    public function setFailedRoutingKey(string $failedRoutingKey): QueueConfig
     {
         $this->failedRoutingKey = $failedRoutingKey;
 
@@ -249,24 +237,9 @@ class Config
         return $this->quorum;
     }
 
-    public function setQuorum($quorum): Config
+    public function setQuorum($quorum): QueueConfig
     {
         $this->quorum = $this->toBoolean($quorum);
-
-        return $this;
-    }
-
-    /**
-     * Holds all unknown queue options provided in the connection config.
-     */
-    public function getOptions(): array
-    {
-        return $this->options;
-    }
-
-    public function setOptions(array $options): Config
-    {
-        $this->options = $options;
 
         return $this;
     }
