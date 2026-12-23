@@ -1,5 +1,14 @@
 <?php
 
+/*
+ * This file is part of the jiannei/laravel-rabbitmq.
+ *
+ * (c) jiannei <longjian.huang@foxmail.com>
+ *
+ * This source file is subject to the MIT license that is bundled
+ * with this source code in the file LICENSE.
+ */
+
 namespace Jiannei\LaravelRabbitMQ\Tests\Feature;
 
 use Illuminate\Contracts\Debug\ExceptionHandler;
@@ -14,7 +23,6 @@ use Jiannei\LaravelRabbitMQ\Queue\Jobs\RabbitMQJob;
 use Jiannei\LaravelRabbitMQ\Queue\RabbitMQQueue;
 use Jiannei\LaravelRabbitMQ\Tests\Jobs\FailingJob;
 use Jiannei\LaravelRabbitMQ\Tests\TestCase;
-
 use PhpAmqpLib\Channel\AMQPChannel;
 use PhpAmqpLib\Exception\AMQPRuntimeException;
 use PhpAmqpLib\Message\AMQPMessage;
@@ -69,7 +77,8 @@ class FailedJobTest extends TestCase
         $queue->expects($this->once())->method('laterRaw')->willThrowException(new AMQPRuntimeException('Release failed.'));
         $queue->expects($this->once())->method('reject')->with($this->anything(), true);
         $queue->expects($this->never())->method('ack');
-        $this->app->instance('release-handler', new class {
+        $this->app->instance('release-handler', new class
+        {
             public function fire($job): void
             {
                 $job->release(5);

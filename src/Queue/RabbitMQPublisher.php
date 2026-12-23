@@ -1,5 +1,14 @@
 <?php
 
+/*
+ * This file is part of the jiannei/laravel-rabbitmq.
+ *
+ * (c) jiannei <longjian.huang@foxmail.com>
+ *
+ * This source file is subject to the MIT license that is bundled
+ * with this source code in the file LICENSE.
+ */
+
 namespace Jiannei\LaravelRabbitMQ\Queue;
 
 use Closure;
@@ -38,7 +47,6 @@ final class RabbitMQPublisher
 
     public function publish(AMQPMessage $message, Closure $route, array $context, bool $retry, bool $pinned): void
     {
-
         $this->send($route, static function (AMQPChannel $channel, $exchange, $destination) use ($message) {
             $channel->basic_publish($message, $exchange, $destination, true);
         }, $context, $retry, $pinned);
@@ -73,7 +81,7 @@ final class RabbitMQPublisher
 
         try {
             $channel = $this->write($prepare, $write, $pinned);
-        } catch (AMQPConnectionClosedException | AMQPChannelClosedException | AMQPIOException | AMQPSocketException $exception) {
+        } catch (AMQPConnectionClosedException|AMQPChannelClosedException|AMQPIOException|AMQPSocketException $exception) {
             // Retain the legacy single-host reconnect only for first deliveries.
             if ($this->failover->enabled() || $retry || ! Failover::isTransportFailure($exception)) {
                 throw $exception;
