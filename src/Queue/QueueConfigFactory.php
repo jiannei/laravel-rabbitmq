@@ -31,6 +31,10 @@ class QueueConfigFactory
                 $queueConfig->setPublishConfirmTimeout($config['publish_confirm_timeout']);
             }
 
+            if (isset($config['require_predeclared'])) {
+                $queueConfig->setRequirePredeclared($config['require_predeclared']);
+            }
+
             if (isset($config['quorum_delay_queues'])) {
                 $queueConfig->setQuorumDelayQueues($config['quorum_delay_queues']);
             }

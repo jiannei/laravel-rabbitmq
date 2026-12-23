@@ -2,6 +2,7 @@
 
 namespace Jiannei\LaravelRabbitMQ\Queue;
 
+use Closure;
 use Jiannei\LaravelRabbitMQ\Queue\Connection\Channels;
 use PhpAmqpLib\Channel\AMQPChannel;
 use PhpAmqpLib\Exception\AMQPProtocolChannelException;
@@ -15,14 +16,19 @@ final class RabbitMQTopology
 
     private $config;
 
+    private $probeChannel;
+
+    private $freshProbes;
+
     private $queues = [];
 
     private $exchanges = [];
 
-    public function __construct(Channels $channels, QueueConfig $config)
+    public function __construct(Channels $channels, QueueConfig $config, bool $failover)
     {
         $this->channels = $channels;
         $this->config = $config;
+        $this->freshProbes = $failover || $config->requiresPredeclared();
     }
 
     public function size(string $queue): int
@@ -32,28 +38,51 @@ final class RabbitMQTopology
 
     public function queueExists(string $queue): bool
     {
-        return isset($this->queues[$queue]) || $this->inspectQueue($queue) !== null;
+        return (! $this->freshProbes && isset($this->queues[$queue])) || $this->inspectQueue($queue) !== null;
     }
 
     private function inspectQueue(string $queue): ?int
     {
-        // A failed passive declaration closes its channel; never probe on the delivery channel.
-        $channel = $this->channels->open();
-        try {
+        $size = $this->probe(static function (AMQPChannel $channel) use ($queue) {
             $result = $channel->queue_declare($queue, true);
-            $this->queues[$queue] = true;
 
             return $result[1] ?? 0;
+        });
+        if ($size === null) {
+            $this->forgetQueue($queue);
+        } else {
+            $this->queues[$queue] = true;
+        }
+
+        return $size;
+    }
+
+    private function probe(Closure $inspect)
+    {
+        // Passive declarations close their channel on a miss. Never probe on a delivery channel.
+        $channel = $this->probeChannel;
+        if (! $channel || ! $channel->is_open()) {
+            $channel = $this->channels->open();
+        }
+        $this->probeChannel = null;
+        try {
+            $result = $inspect($channel);
+            if ($this->freshProbes) {
+                // Reuse the channel, not the result: this RPC also detects a dead endpoint before writing.
+                $this->probeChannel = $channel;
+            }
+
+            return $result;
         } catch (AMQPProtocolChannelException $exception) {
             if ($exception->amqp_reply_code !== 404) {
                 throw $exception;
             }
 
-            $this->forgetQueue($queue);
-
             return null;
         } finally {
-            $this->channels->discard($channel);
+            if (! $this->probeChannel) {
+                $this->channels->discard($channel);
+            }
         }
     }
 
@@ -104,25 +133,20 @@ final class RabbitMQTopology
 
     public function exchangeExists(string $exchange): bool
     {
-        if (isset($this->exchanges[$exchange])) {
+        if (! $this->freshProbes && isset($this->exchanges[$exchange])) {
             return true;
         }
 
-        $channel = $this->channels->open();
-        try {
+        $exists = $this->probe(static function (AMQPChannel $channel) use ($exchange) {
             $channel->exchange_declare($exchange, '', true);
-            $this->exchanges[$exchange] = true;
 
             return true;
-        } catch (AMQPProtocolChannelException $exception) {
-            if ($exception->amqp_reply_code === 404) {
-                return false;
-            }
-
-            throw $exception;
-        } finally {
-            $this->channels->discard($channel);
+        });
+        if ($exists) {
+            $this->exchanges[$exchange] = true;
         }
+
+        return (bool) $exists;
     }
 
     public function declareExchange(string $name, string $type, bool $durable, bool $autoDelete, array $arguments): void
@@ -191,6 +215,7 @@ final class RabbitMQTopology
 
     public function reset(): void
     {
+        $this->probeChannel = null;
         $this->queues = $this->exchanges = [];
     }
 }

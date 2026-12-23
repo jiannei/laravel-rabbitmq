@@ -21,6 +21,8 @@ class QueueConfig
 
     protected $quorumDelayQueues = false;
 
+    protected $requirePredeclared = false;
+
     protected $exchange = '';
 
     protected $exchangeType = 'direct';
@@ -124,6 +126,23 @@ class QueueConfig
         }
 
         $this->publishConfirmTimeout = (float) $timeout;
+
+        return $this;
+    }
+
+    public function requiresPredeclared(): bool
+    {
+        return $this->requirePredeclared;
+    }
+
+    public function setRequirePredeclared($enabled): QueueConfig
+    {
+        $value = filter_var($enabled, FILTER_VALIDATE_BOOLEAN, FILTER_NULL_ON_FAILURE);
+        if ($value === null) {
+            throw new InvalidArgumentException('require_predeclared must be a boolean.');
+        }
+
+        $this->requirePredeclared = $value;
 
         return $this;
     }

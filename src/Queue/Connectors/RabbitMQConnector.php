@@ -6,6 +6,7 @@ use Illuminate\Contracts\Queue\Queue;
 use Illuminate\Queue\Connectors\ConnectorInterface;
 use Illuminate\Support\Arr;
 use InvalidArgumentException;
+use Jiannei\LaravelRabbitMQ\Queue\Connection\ConnectionConfigFactory;
 use Jiannei\LaravelRabbitMQ\Queue\RabbitMQQueue;
 
 class RabbitMQConnector implements ConnectorInterface
@@ -51,13 +52,13 @@ class RabbitMQConnector implements ConnectorInterface
             }
         }
 
-        if (! empty($config['hosts'])) {
+        if (! empty($config['hosts']) && ! isset($connection['hosts']) && ! isset($connection['host'])) {
             $connection = self::withHosts($connection, $config['hosts']);
         }
         if ($vhost !== null && ! isset($connection['vhost'])) {
             $connection['vhost'] = $vhost;
         }
-        if (isset($defaults['connection']['hosts']) && ! isset($connection['host']) && ! isset($connection['hosts'])) {
+        if (! empty($defaults['connection']['hosts']) && ! isset($connection['host']) && ! isset($connection['hosts'])) {
             $connection = self::withHosts($connection, $defaults['connection']['hosts']);
         }
         // A host list replaces the inherited list, never merge brokers by numeric index.
@@ -79,8 +80,12 @@ class RabbitMQConnector implements ConnectorInterface
         return array_replace_recursive($defaults, $config);
     }
 
-    private static function withHosts(array $connection, array $hosts): array
+    private static function withHosts(array $connection, $hosts): array
     {
+        if (! is_array($hosts)) {
+            throw new InvalidArgumentException('RabbitMQ hosts must be an array of endpoints.');
+        }
+        $hosts = array_map([ConnectionConfigFactory::class, 'endpoint'], $hosts);
         if (count($hosts) === 1) {
             return $connection + reset($hosts);
         }

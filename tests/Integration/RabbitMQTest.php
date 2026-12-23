@@ -185,6 +185,39 @@ class RabbitMQTest extends TestCase
         $job->delete();
     }
 
+    public function testPredeclaredQueuesRequireDeploymentAndRejectIncompatibleRedeclarations(): void
+    {
+        $this->connect(['require_predeclared' => true]);
+        $name = 'test.'.Str::random(24);
+        $this->queues[] = $name;
+        try {
+            $this->queue->later(1, new ExampleJob('missing'), '', $name);
+            $this->fail('A missing destination must fail before creating a delay queue.');
+        } catch (AMQPRuntimeException $exception) {
+            $this->assertSame(404, $exception->getCode());
+            $this->assertFalse($this->queue->queueExists($name));
+        }
+
+        $arguments = ['name' => $name, 'connection' => 'integration', '--quorum' => '0'];
+        $this->assertSame(0, Artisan::call('rabbitmq:queue-declare', $arguments));
+        $this->assertSame(0, Artisan::call('rabbitmq:queue-declare', $arguments));
+        $id = $this->queue->push(new ExampleJob('ready'), '', $name);
+        try {
+            Artisan::call('rabbitmq:queue-declare', $arguments + ['--max-priority' => '8']);
+            $this->fail('An incompatible deployment must not replace the existing queue.');
+        } catch (AMQPRuntimeException $exception) {
+            $this->assertSame(406, $exception->getCode());
+            $this->assertStringContainsString($name, $exception->getMessage());
+        }
+        $job = $this->nextJob($name);
+        $this->assertSame($id, $job->getJobId());
+        $job->delete();
+        $this->queue->deleteQueue($name);
+        $this->expectException(AMQPRuntimeException::class);
+        $this->expectExceptionCode(404);
+        $this->queue->bulk([new ExampleJob('removed')], '', $name);
+    }
+
     public function testQuorumDelayQueueForwardsTheOriginalJobWithoutCountingTtlAsARetry(): void
     {
         $this->connect(['quorum_delay_queues' => true]);

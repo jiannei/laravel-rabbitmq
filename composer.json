@@ -30,7 +30,9 @@
     },
     "scripts": {
         "test": "vendor/bin/phpunit",
-        "test:laradock": "@php tests/Integration/laradock.php"
+        "test:laradock": "@php tests/Integration/laradock.php",
+        "test:recovery": "@php tests/Recovery/laradock.php",
+        "test:cluster": "@php tests/Cluster/laradock.php"
     },
 
     "extra": {

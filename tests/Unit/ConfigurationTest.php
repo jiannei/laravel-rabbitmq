@@ -34,6 +34,11 @@ class ConfigurationTest extends TestCase
         $app['config']->set('queue.connections.shared', [
             'driver' => 'rabbitmq', 'connection' => ['vhost' => '/'],
         ]);
+        $app['config']->set('queue.connections.cluster', [
+            'driver' => 'rabbitmq',
+            'connection' => ['hosts' => ['first', ['host' => 'second', 'port' => 5673]]],
+            'options' => ['require_predeclared' => true],
+        ]);
     }
 
     public function testCustomConnectionsInheritDefaultsButNotTheDefaultVhost(): void
@@ -65,7 +70,7 @@ class ConfigurationTest extends TestCase
         $cached['queue'] = new QueueManager($cached);
         (new LaravelServiceProvider($cached))->boot();
 
-        foreach (['rabbitmq', 'orders', 'shared'] as $name) {
+        foreach (['rabbitmq', 'orders', 'shared', 'cluster'] as $name) {
             $config = $cached['config']->get("queue.connections.{$name}");
             $this->assertSame(config("queue.connections.{$name}"), $config);
             $this->assertSame($config, RabbitMQConnector::normalize($config));
@@ -154,6 +159,53 @@ class ConfigurationTest extends TestCase
         $this->assertContains(['host' => $connection->getHost(), 'vhost' => $connection->getVhost()], $hosts);
         $custom = RabbitMQConnector::normalize([], $config, 'orders');
         $this->assertSame('orders', ConnectionConfigFactory::make($custom['connection'])->getVhost());
+    }
+
+    public function testHostListsInheritCommonFieldsButAreNeverMergedByIndex(): void
+    {
+        $cluster = config('queue.connections.cluster');
+        $hosts = ConnectionConfigFactory::candidates($cluster['connection']);
+        $this->assertSame(['first', 'second'], array_column($hosts, 'host'));
+        $this->assertSame([5672, 5673], array_column($hosts, 'port'));
+        $this->assertSame(['cluster', 'cluster'], array_column($hosts, 'vhost'));
+        $this->assertTrue(QueueConfigFactory::make($cluster['options'])->requiresPredeclared());
+
+        $inherited = RabbitMQConnector::normalize(['connection' => ['port' => 5674]], $cluster, 'orders');
+        $candidates = ConnectionConfigFactory::candidates($inherited['connection']);
+        $this->assertSame([5674, 5674], array_column($candidates, 'port'));
+        $this->assertSame(['orders', 'orders'], array_column($candidates, 'vhost'));
+        $single = RabbitMQConnector::normalize(['connection' => ['host' => 'only'], 'hosts' => ['old']], $cluster);
+        $this->assertSame('only', ConnectionConfigFactory::make($single['connection'])->getHost());
+        $this->assertArrayNotHasKey('hosts', $single['connection']);
+        $override = RabbitMQConnector::normalize(['connection' => ['hosts' => [' replacement ']]], $cluster);
+        $this->assertSame('replacement', ConnectionConfigFactory::make($override['connection'])->getHost());
+        $this->assertCount(1, ConnectionConfigFactory::candidates($override['connection']));
+    }
+
+    /** @dataProvider unsafeEndpointConfigurations */
+    public function testInvalidFailoverConfigurationsAreRejectedBeforeConnecting(array $connection): void
+    {
+        $this->expectException(InvalidArgumentException::class);
+        new RabbitMQQueue([], $connection);
+    }
+
+    public function unsafeEndpointConfigurations(): array
+    {
+        return [
+            'empty endpoint' => [['hosts' => ['first', '  ']]],
+            'duplicate' => [['hosts' => ['first', ['host' => ' FIRST ', 'port' => '5672']]]],
+            'invalid port' => [['hosts' => ['first', ['host' => 'second', 'port' => 65536]]]],
+            'invalid shared port' => [['hosts' => ['first', 'second'], 'port' => 0]],
+            'nested hosts' => [['hosts' => ['first', ['host' => 'second', 'hosts' => ['other']]]]],
+            'different vhost' => [['hosts' => ['first', ['host' => 'second', 'vhost' => 'another']]]],
+            'TLS downgrade' => [['secure' => true, 'hosts' => ['first', ['host' => 'second', 'secure' => false]]]],
+            'TLS verification' => [['secure' => true, 'hosts' => ['first', ['host' => 'second', 'ssl_verify' => false]]]],
+            'common TLS disabled on both hosts' => [['secure' => true, 'hosts' => [
+                ['host' => 'first', 'secure' => false], ['host' => 'second', 'secure' => false],
+            ]]],
+            'negative backoff' => [['failover_backoff' => -1]],
+            'unbounded backoff' => [['failover_backoff' => 1001]],
+        ];
     }
 
     public function testUnsupportedConnectionClassIsNotSilentlyReplaced(): void

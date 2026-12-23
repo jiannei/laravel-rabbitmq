@@ -1,0 +1,19 @@
+# One-off service: never inherit the running broker's data, ports, hostname or network aliases.
+services:
+  rabbitmq-recovery:
+    image: ${RABBITMQ_RECOVERY_IMAGE:?Use composer test:recovery}
+    networks: [backend]
+    volumes:
+      - /var/lib/rabbitmq
+    environment:
+      RABBITMQ_DEFAULT_USER: recovery
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_RECOVERY_PASSWORD:?Missing temporary password}
+      RABBITMQ_DEFAULT_VHOST: laravel_rabbitmq_recovery
+    restart: "no"
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "check_running"]
+      interval: 5s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+      start_interval: 2s

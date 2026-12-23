@@ -3,11 +3,15 @@
 use Jiannei\LaravelRabbitMQ\Queue\Jobs\RabbitMQJob;
 use Jiannei\LaravelRabbitMQ\Queue\QueueConfig;
 
+$hosts = trim((string) env('RABBITMQ_HOSTS', ''));
+
 return [
     'driver' => 'rabbitmq',
     'queue' => env('RABBITMQ_QUEUE', 'default'),
     'connection' => [
         'host' => env('RABBITMQ_HOST', '127.0.0.1'),
+        'hosts' => $hosts === '' ? [] : array_map('trim', explode(',', $hosts)),
+        'failover_backoff' => env('RABBITMQ_FAILOVER_BACKOFF', 100),
         'port' => env('RABBITMQ_PORT', 5672),
         'user' => env('RABBITMQ_USER', 'guest'),
         'password' => env('RABBITMQ_PASSWORD', 'guest'),
@@ -29,6 +33,7 @@ return [
     'options' => [
         'publish_confirm_timeout' => env('RABBITMQ_PUBLISH_CONFIRM_TIMEOUT', QueueConfig::DEFAULT_PUBLISH_CONFIRM_TIMEOUT),
         'quorum_delay_queues' => env('RABBITMQ_QUORUM_DELAY_QUEUES', false),
+        'require_predeclared' => env('RABBITMQ_REQUIRE_PREDECLARED', false),
         'job' => env('RABBITMQ_JOB', RabbitMQJob::class),
         'prioritize_delayed' => env('RABBITMQ_PRIORITIZE_DELAYED', false),
         'max_priority' => env('RABBITMQ_MAX_PRIORITY', 2),

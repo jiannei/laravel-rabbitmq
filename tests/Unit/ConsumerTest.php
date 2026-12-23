@@ -207,7 +207,8 @@ class ConsumerTest extends TestCase
 
     private function consumer(AMQPChannel $channel): Consumer
     {
-        $queue = $this->createPartialMock(RabbitMQQueue::class, ['getChannel', 'getJobClass']);
+        $queue = $this->getMockBuilder(RabbitMQQueue::class)->setConstructorArgs([[], []])
+            ->onlyMethods(['getChannel', 'getJobClass'])->getMock();
         $queue->setContainer($this->app);
         $queue->setConnectionName('rabbitmq');
         $queue->method('getChannel')->willReturn($channel);

@@ -5,6 +5,7 @@ namespace Jiannei\LaravelRabbitMQ\Queue;
 use Closure;
 use Illuminate\Support\Facades\Log;
 use Jiannei\LaravelRabbitMQ\Queue\Connection\Channels;
+use Jiannei\LaravelRabbitMQ\Queue\Connection\Failover;
 use PhpAmqpLib\Channel\AMQPChannel;
 use PhpAmqpLib\Exception\AMQPChannelClosedException;
 use PhpAmqpLib\Exception\AMQPConnectionClosedException;
@@ -19,81 +20,102 @@ final class RabbitMQPublisher
 {
     private $channels;
 
+    private $failover;
+
     private $timeout;
 
     private $reconnect;
 
     private $confirmChannel;
 
-    public function __construct(Channels $channels, float $timeout, Closure $reconnect)
+    public function __construct(Channels $channels, Failover $failover, float $timeout, Closure $reconnect)
     {
         $this->channels = $channels;
+        $this->failover = $failover;
         $this->timeout = $timeout;
         $this->reconnect = $reconnect;
     }
 
-    public function publish(AMQPMessage $message, Closure $route, array $context, bool $retry): void
+    public function publish(AMQPMessage $message, Closure $route, array $context, bool $retry, bool $pinned): void
     {
-        // A replacement must be confirmed before Laravel can forget the original job.
-        $timeout = $retry && ! $this->timeout ? QueueConfig::DEFAULT_PUBLISH_CONFIRM_TIMEOUT : $this->timeout;
 
-        $this->send(function (AMQPChannel $channel) use ($message, $route) {
-            [$exchange, $destination] = $route($channel);
+        $this->send($route, static function (AMQPChannel $channel, $exchange, $destination) use ($message) {
             $channel->basic_publish($message, $exchange, $destination, true);
-        }, $context, $timeout, ! $retry);
+        }, $context, $retry, $pinned);
     }
 
     public function bulk(array $messages, string $exchange, string $destination, Closure $prepare): void
     {
         $context = ['count' => count($messages), 'exchange' => $exchange, 'destination' => $destination];
 
-        $this->send(function (AMQPChannel $channel) use ($messages, $exchange, $destination, $prepare) {
+        $route = static function () use ($prepare, $exchange, $destination) {
             $prepare();
 
-            try {
-                foreach ($messages as $message) {
-                    $channel->batch_basic_publish($message, $exchange, $destination, true);
-                }
-                $channel->publish_batch();
-            } catch (Throwable $exception) {
-                // php-amqplib only clears its buffered batch after a successful write.
-                $this->discard($channel);
-
-                throw $exception;
+            return [$exchange, $destination];
+        };
+        $this->send($route, static function (AMQPChannel $channel, $exchange, $destination) use ($messages) {
+            foreach ($messages as $message) {
+                $channel->batch_basic_publish($message, $exchange, $destination, true);
             }
-        }, $context, $this->timeout, true);
+            $channel->publish_batch();
+        }, $context);
     }
 
-    private function send(Closure $publish, array $context, float $timeout, bool $allowReconnect): void
+    private function send(Closure $route, Closure $write, array $context, bool $retry = false, bool $pinned = false): void
     {
-        try {
+        // A replacement must be confirmed before Laravel can forget the original job.
+        $timeout = $retry && ! $this->timeout ? QueueConfig::DEFAULT_PUBLISH_CONFIRM_TIMEOUT : $this->timeout;
+        $prepare = function () use ($route, $timeout) {
             $channel = $this->channel($timeout);
-            $publish($channel);
-        } catch (AMQPConnectionClosedException | AMQPChannelClosedException | AMQPIOException | AMQPSocketException $exception) {
-            if (! $allowReconnect) {
-                if (isset($channel)) {
-                    $this->discard($channel);
-                }
 
+            return [$channel, $route($channel)];
+        };
+
+        try {
+            $channel = $this->write($prepare, $write, $pinned);
+        } catch (AMQPConnectionClosedException | AMQPChannelClosedException | AMQPIOException | AMQPSocketException $exception) {
+            // Retain the legacy single-host reconnect only for first deliveries.
+            if ($this->failover->enabled() || $retry || ! Failover::isTransportFailure($exception)) {
                 throw $exception;
             }
 
             Log::warning('RabbitMQ publish interrupted; retrying once.', $context + ['exception' => get_class($exception)]);
             ($this->reconnect)();
-            $channel = $this->channel($timeout);
-            $publish($channel);
+            $channel = $this->write($prepare, $write, $pinned);
         }
 
-        // Once written, a missing confirmation is ambiguous. Never replay on a lost ACK.
         if ($timeout > 0) {
             try {
                 $channel->wait_for_pending_acks_returns($timeout);
             } catch (Throwable $exception) {
-                $this->discard($channel);
-
-                throw $exception;
+                $this->fail($channel, PublishOutcomeUnknownException::CONFIRM, $exception);
             }
         }
+    }
+
+    private function write(Closure $prepare, Closure $write, bool $pinned): AMQPChannel
+    {
+        // A live release cannot move to another connection: the broker will requeue its delivery.
+        [$channel, $route] = $this->failover->run($prepare, ! $pinned);
+        try {
+            $write($channel, ...$route);
+        } catch (Throwable $exception) {
+            $this->fail($channel, PublishOutcomeUnknownException::WRITE, $exception);
+        }
+
+        return $channel;
+    }
+
+    private function fail(AMQPChannel $channel, string $phase, Throwable $exception): void
+    {
+        if ($this->failover->invalidate($exception)) {
+            throw new PublishOutcomeUnknownException($phase, $exception);
+        }
+
+        // Never reuse outstanding confirms or a partially buffered php-amqplib batch.
+        $this->discard($channel);
+
+        throw $exception;
     }
 
     private function channel(float $timeout): AMQPChannel

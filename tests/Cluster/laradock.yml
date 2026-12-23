@@ -1,0 +1,15 @@
+# Only the temporary cluster members share this per-run cookie, not the Laradock broker.
+services:
+  rabbitmq-recovery:
+    hostname: ${RABBITMQ_RECOVERY_HOST:?Use composer test:cluster}
+    environment:
+      RABBITMQ_RECOVERY_COOKIE: ${RABBITMQ_RECOVERY_COOKIE:?Missing temporary cluster cookie}
+    entrypoint:
+      - /bin/sh
+      - -ec
+      - |
+        if [ ! -s /var/lib/rabbitmq/.erlang.cookie ]; then
+          (umask 077; printenv RABBITMQ_RECOVERY_COOKIE > /var/lib/rabbitmq/.erlang.cookie)
+        fi
+        unset RABBITMQ_RECOVERY_COOKIE
+        exec docker-entrypoint.sh rabbitmq-server

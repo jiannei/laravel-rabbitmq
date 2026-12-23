@@ -10,6 +10,7 @@ use Illuminate\Support\Str;
 use InvalidArgumentException;
 use Jiannei\LaravelRabbitMQ\Queue\Connection\Channels;
 use Jiannei\LaravelRabbitMQ\Queue\Connection\ConnectionFactory;
+use Jiannei\LaravelRabbitMQ\Queue\Connection\Failover;
 use Jiannei\LaravelRabbitMQ\Queue\Jobs\RabbitMQJob;
 use PhpAmqpLib\Channel\AMQPChannel;
 use PhpAmqpLib\Connection\AbstractConnection;
@@ -39,6 +40,9 @@ class RabbitMQQueue extends Queue implements QueueContract
     /** @var QueueConfig */
     protected $config;
 
+    /** @var Failover */
+    private $failover;
+
     /** @var Channels */
     private $channels;
 
@@ -64,13 +68,18 @@ class RabbitMQQueue extends Queue implements QueueContract
             );
         }
 
-        $this->connectionConfig = $connection;
         $this->default = $default;
-        $this->channels = new Channels(function () {
-            return $this->createChannel();
+        $this->failover = new Failover($connection, function () {
+            $this->disconnect();
         });
-        $this->topology = new RabbitMQTopology($this->channels, $this->config);
-        $this->publisher = new RabbitMQPublisher($this->channels, $this->config->getPublishConfirmTimeout(), function () {
+        $this->connectionConfig = $this->failover->current();
+        $this->channels = new Channels(function () {
+            return $this->failover->run(function () {
+                return $this->createChannel();
+            });
+        });
+        $this->topology = new RabbitMQTopology($this->channels, $this->config, $this->failover->enabled());
+        $this->publisher = new RabbitMQPublisher($this->channels, $this->failover, $this->config->getPublishConfirmTimeout(), function () {
             $this->reconnect();
         });
     }
@@ -80,7 +89,9 @@ class RabbitMQQueue extends Queue implements QueueContract
      */
     public function size($queue = null): int
     {
-        return $this->topology->size($this->getQueue($queue));
+        return $this->failover->run(function () use ($queue) {
+            return $this->topology->size($this->getQueue($queue));
+        });
     }
 
     public function push($job, $data = '', $queue = null)
@@ -120,7 +131,7 @@ class RabbitMQQueue extends Queue implements QueueContract
         $route = function (AMQPChannel $channel) use ($destination, $exchange, $type, $retry, $ttl) {
             if (! $retry) {
                 $this->declareDestination($destination, $exchange, $type);
-            } elseif ($ttl > 0) {
+            } elseif ($ttl > 0 || $this->failover->enabled() || $this->config->requiresPredeclared()) {
                 // A delay queue confirm alone cannot detect a missing final queue.
                 $channel->queue_declare($destination, true);
             }
@@ -135,7 +146,7 @@ class RabbitMQQueue extends Queue implements QueueContract
         };
 
         $context = compact('id', 'queue', 'exchange', 'destination');
-        $this->publisher->publish($message, $route, $context, $retry || $attempts > 0);
+        $this->publisher->publish($message, $route, $context, $retry || $attempts > 0, $attempts > 0);
 
         return $id;
     }
@@ -229,15 +240,17 @@ class RabbitMQQueue extends Queue implements QueueContract
         $this->getJobClass(); // Validate the wrapper before reserving a delivery.
 
         try {
-            $channel = $this->getChannel();
-            $message = $channel->basic_get($queue);
-        } catch (AMQPTimeoutException $exception) {
-            // A late basic.get-ok has no queue name and could be mistaken for the next poll.
-            if (isset($channel)) {
-                $this->channels->discard($channel);
-            }
+            $message = $this->failover->run(function () use ($queue) {
+                $channel = $this->getChannel();
+                try {
+                    return $channel->basic_get($queue);
+                } catch (AMQPTimeoutException $exception) {
+                    // A late basic.get-ok must not be mistaken for the next queue's response.
+                    $this->channels->discard($channel);
 
-            throw $exception;
+                    throw $exception;
+                }
+            });
         } catch (AMQPProtocolChannelException $exception) {
             if ($exception->amqp_reply_code !== 404) {
                 throw $exception;
@@ -247,6 +260,10 @@ class RabbitMQQueue extends Queue implements QueueContract
 
             return null;
         } catch (AMQPChannelClosedException | AMQPConnectionClosedException $exception) {
+            if (! Failover::isTransportFailure($exception)) {
+                throw $exception;
+            }
+
             // Laravel 6's Worker recognizes this phrase and exits instead of polling a broken connection.
             throw new AMQPRuntimeException('Lost connection: '.$exception->getMessage(), $exception->getCode(), $exception);
         }
@@ -288,7 +305,8 @@ class RabbitMQQueue extends Queue implements QueueContract
     public function canRespond(RabbitMQJob $job): bool
     {
         $channel = $job->getRabbitMQMessage()->getChannel();
-        if ($channel && $channel->is_open() && ! $channel->closeIfDisconnected()) {
+        if ($channel && $channel->is_open() && ! $channel->closeIfDisconnected()
+            && (! $this->failover->enabled() || ($this->connection && $channel->getConnection() === $this->connection))) {
             return true;
         }
 
@@ -334,16 +352,24 @@ class RabbitMQQueue extends Queue implements QueueContract
     {
         if ($exchange !== null && $exchange !== '') {
             if (! $this->exchangeExists($exchange)) {
+                if ($this->config->requiresPredeclared()) {
+                    throw new AMQPRuntimeException("RabbitMQ exchange [{$exchange}] must be predeclared.", 404);
+                }
                 $this->declareExchange($exchange, $exchangeType);
             }
         } elseif (! $this->queueExists($destination)) {
+            if ($this->config->requiresPredeclared()) {
+                throw new AMQPRuntimeException("RabbitMQ queue [{$destination}] must be predeclared.", 404);
+            }
             $this->declareQueue($destination);
         }
     }
 
     public function exchangeExists(string $exchange): bool
     {
-        return $this->topology->exchangeExists($exchange);
+        return $this->failover->run(function () use ($exchange) {
+            return $this->topology->exchangeExists($exchange);
+        });
     }
 
     /** @deprecated Use exchangeExists(). */
@@ -359,7 +385,9 @@ class RabbitMQQueue extends Queue implements QueueContract
         bool $autoDelete = false,
         array $arguments = []
     ): void {
-        $this->topology->declareExchange($name, $type, $durable, $autoDelete, $arguments);
+        $this->failover->run(function () use ($name, $type, $durable, $autoDelete, $arguments) {
+            $this->topology->declareExchange($name, $type, $durable, $autoDelete, $arguments);
+        });
     }
 
     public function deleteExchange(string $name, bool $unused = false): void
@@ -369,7 +397,9 @@ class RabbitMQQueue extends Queue implements QueueContract
 
     public function queueExists(?string $name = null): bool
     {
-        return $this->topology->queueExists($this->getQueue($name));
+        return $this->failover->run(function () use ($name) {
+            return $this->topology->queueExists($this->getQueue($name));
+        });
     }
 
     /** @deprecated Use queueExists(). */
@@ -384,7 +414,9 @@ class RabbitMQQueue extends Queue implements QueueContract
         bool $autoDelete = false,
         array $arguments = []
     ): void {
-        $this->topology->declareQueue($name, $durable, $autoDelete, $arguments + $this->getQueueArguments($name));
+        $this->failover->run(function () use ($name, $durable, $autoDelete, $arguments) {
+            $this->topology->declareQueue($name, $durable, $autoDelete, $arguments + $this->getQueueArguments($name));
+        }, $name !== '');
     }
 
     protected function getQueueArguments(string $destination): array
@@ -404,7 +436,9 @@ class RabbitMQQueue extends Queue implements QueueContract
 
     public function bindQueue(string $queue, string $exchange, string $routingKey = ''): void
     {
-        $this->topology->bindQueue($queue, $exchange, $routingKey);
+        $this->failover->run(function () use ($queue, $exchange, $routingKey) {
+            $this->topology->bindQueue($queue, $exchange, $routingKey);
+        });
     }
 
     public function purge(?string $queue = null): void
@@ -420,7 +454,9 @@ class RabbitMQQueue extends Queue implements QueueContract
     public function getConnection(): AbstractConnection
     {
         if ($this->connection === null) {
-            $this->connection = ConnectionFactory::make($this->connectionConfig);
+            $this->connection = $this->failover->run(function () {
+                return $this->createConnection($this->connectionConfig);
+            });
         }
 
         return $this->connection;
@@ -429,6 +465,11 @@ class RabbitMQQueue extends Queue implements QueueContract
     public function getChannel($forceNew = false): AMQPChannel
     {
         return $this->channels->consumer($forceNew);
+    }
+
+    protected function createConnection(array $config): AbstractConnection
+    {
+        return ConnectionFactory::make($config);
     }
 
     protected function createChannel(): AMQPChannel
@@ -441,6 +482,23 @@ class RabbitMQQueue extends Queue implements QueueContract
         $this->resetChannels();
         if ($this->connection !== null) {
             $this->connection->reconnect();
+        }
+    }
+
+    private function disconnect(): void
+    {
+        $connection = $this->connection;
+        $this->connection = $this->currentJob = null;
+        $this->connectionConfig = $this->failover->current();
+        $this->resetChannels();
+
+        // Never settle an old delivery or mask the transport exception while failing over.
+        if ($connection) {
+            try {
+                $connection->close();
+            } catch (Exception $exception) {
+                Log::warning('RabbitMQ connection cleanup failed.', ['exception' => get_class($exception)]);
+            }
         }
     }
 

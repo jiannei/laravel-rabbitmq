@@ -3,17 +3,63 @@
 namespace Jiannei\LaravelRabbitMQ\Queue\Connection;
 
 use Illuminate\Support\Arr;
+use InvalidArgumentException;
 use PhpAmqpLib\Connection\AMQPConnectionConfig;
 
 class ConnectionConfigFactory
 {
+    public static function endpoint($host, array $defaults = []): array
+    {
+        if (is_string($host)) {
+            $host = ['host' => $host];
+        }
+        if (! is_array($host) || ! is_string($host['host'] ?? null) || trim($host['host']) === '' || isset($host['hosts'])) {
+            throw new InvalidArgumentException('Each RabbitMQ endpoint requires a single non-empty host.');
+        }
+        $host['host'] = trim($host['host']);
+        $host += $defaults;
+        if (array_key_exists('port', $host)) {
+            $port = filter_var($host['port'], FILTER_VALIDATE_INT);
+            if (is_bool($host['port']) || $port === false || $port < 1 || $port > 65535) {
+                throw new InvalidArgumentException('RabbitMQ port must be between 1 and 65535.');
+            }
+            $host['port'] = $port;
+        }
+
+        return $host;
+    }
+
+    public static function candidates(array $config): array
+    {
+        $hosts = $config['hosts'] ?? [];
+        unset($config['hosts']);
+        if ($hosts === []) {
+            return [$config];
+        }
+        if (! is_array($hosts)) {
+            throw new InvalidArgumentException('RabbitMQ hosts must be an array of endpoints.');
+        }
+
+        $candidates = [];
+        foreach ($hosts as $host) {
+            $candidate = self::endpoint($host, $config + ['port' => 5672]);
+            $key = strtolower($candidate['host']).':'.$candidate['port'];
+            if (isset($candidates[$key])) {
+                throw new InvalidArgumentException('Duplicate RabbitMQ host and port in failover list.');
+            }
+            $candidates[$key] = $candidate;
+        }
+
+        return array_values($candidates);
+    }
+
     /**
      * Create a config object from config array.
      */
     public static function make(array $config = []): AMQPConnectionConfig
     {
         if (! empty($config['hosts'])) {
-            $config = Arr::first(Arr::shuffle($config['hosts'])) + $config;
+            $config = self::candidates($config)[0];
         }
 
         return tap(new AMQPConnectionConfig(), function (AMQPConnectionConfig $connectionConfig) use ($config) {
