@@ -5,6 +5,7 @@ namespace Jiannei\LaravelRabbitMQ\Tests\Unit;
 use Illuminate\Contracts\Debug\ExceptionHandler;
 use Illuminate\Contracts\Queue\Factory;
 use Illuminate\Queue\WorkerOptions as LaravelWorkerOptions;
+use Illuminate\Support\Facades\Artisan;
 use InvalidArgumentException;
 use Jiannei\LaravelRabbitMQ\Console\Commands\ConsumeCommand;
 use Jiannei\LaravelRabbitMQ\Queue\Consumer;
@@ -14,6 +15,7 @@ use Jiannei\LaravelRabbitMQ\Queue\WorkerOptions;
 use Jiannei\LaravelRabbitMQ\Tests\TestCase;
 use LogicException;
 use PhpAmqpLib\Channel\AMQPChannel;
+use PhpAmqpLib\Exception\AMQPTimeoutException;
 use PhpAmqpLib\Message\AMQPMessage;
 use RuntimeException;
 use Symfony\Component\Console\Tester\CommandTester;
@@ -50,11 +52,34 @@ class ConsumerTest extends TestCase
         $this->commandOptions(['--prefetch-count' => '65536']);
     }
 
-    public function testSubscribesOncePerQueueAndDispatchesToTheMatchingQueue()
+    public function testOnceTakesPrecedenceOverStopWhenEmpty()
+    {
+        $worker = $this->createMock(Consumer::class);
+        $worker->expects($this->once())->method('runNextJob')->with('rabbitmq', 'high,0');
+        $worker->expects($this->never())->method('daemon');
+
+        $this->execute($worker, ['--queue' => 'high,0', '--once' => true, '--stop-when-empty' => true]);
+    }
+
+    public function testStopWhenEmptyPollsInOrderUntilAllQueuesAreEmpty()
+    {
+        $channel = $this->createMock(AMQPChannel::class);
+        $channel->expects($this->never())->method('basic_qos');
+        $channel->expects($this->never())->method('basic_consume');
+        $channel->expects($this->exactly(4))->method('basic_get')->withConsecutive(
+            ['high'], ['0'], ['high'], ['0']
+        )->willReturnOnConsecutiveCalls(null, new AMQPMessage('{}'), null, null);
+
+        $consumer = $this->consumer($channel);
+        $this->assertStops($consumer, ['--queue' => 'high,0', '--sleep' => '0', '--stop-when-empty' => true]);
+        $this->assertSame(['0'], $consumer->queues);
+    }
+
+    public function testSubscribesOncePerQueueAndDispatchesToTheMatchingQueueAfterAnIdleTimeout()
     {
         $channel = $this->createMock(AMQPChannel::class);
         $channel->method('is_open')->willReturn(true);
-        $channel->method('is_consuming')->willReturnOnConsecutiveCalls(true, true, false);
+        $channel->method('is_consuming')->willReturnOnConsecutiveCalls(true, true, true, false);
         $channel->expects($this->once())->method('basic_qos')->with(0, 10, false);
         $priority = ['x-priority' => ['I', 0]];
         $callbacks = [];
@@ -66,10 +91,12 @@ class ConsumerTest extends TestCase
 
             return $args[1];
         });
-        $channel->expects($this->exactly(2))->method('wait')->willReturnCallback(function () use (&$callbacks) {
+        $deliver = $this->returnCallback(function () use (&$callbacks) {
             $callback = array_shift($callbacks);
             $callback(new AMQPMessage('{}'));
         });
+        $channel->expects($this->exactly(3))->method('wait')->with(null, false, 1)
+            ->willReturnOnConsecutiveCalls($this->throwException(new AMQPTimeoutException()), $deliver, $deliver);
 
         $consumer = $this->consumer($channel);
         $options = $this->commandOptions(['--consumer-tag' => 'worker', '--x-priority' => '0']);
@@ -112,21 +139,21 @@ class ConsumerTest extends TestCase
         $this->assertNotSame($tags[0], $tags[1]);
     }
 
-    public function testStopWhenEmptyCancelsTheTagsReturnedByTheBroker()
+    public function testRestartWhileIdleCancelsTheTagsReturnedByTheBroker()
     {
         $channel = $this->createMock(AMQPChannel::class);
         $channel->method('is_open')->willReturn(true);
         $channel->method('is_consuming')->willReturnOnConsecutiveCalls(true, true, true, false);
         $channel->method('basic_consume')->willReturnOnConsecutiveCalls('first', 'second');
+        $channel->expects($this->once())->method('wait')->with(null, false, 1)->willReturnCallback(function () {
+            Artisan::call('queue:restart');
+            throw new AMQPTimeoutException();
+        });
         $channel->expects($this->exactly(2))->method('basic_cancel')->withConsecutive(
             ['first', false, true], ['second', false, true]
         );
 
-        $this->expectException(RuntimeException::class);
-        $this->expectExceptionMessage('Worker stopped');
-        $this->expectExceptionCode(Consumer::EXIT_SUCCESS);
-        $options = $this->commandOptions(['--sleep' => '0', '--stop-when-empty' => true]);
-        $this->consumer($channel)->daemon('rabbitmq', 'a,b', $options);
+        $this->assertStops($this->consumer($channel), ['--queue' => 'a,b']);
     }
 
     public function testClosedChannelStopsWithoutWaitingAgainOrCancelling()
@@ -143,11 +170,18 @@ class ConsumerTest extends TestCase
         });
         $channel->expects($this->never())->method('basic_cancel');
 
-        $this->expectException(RuntimeException::class);
-        $this->expectExceptionMessage('Worker stopped');
-        $this->expectExceptionCode(Consumer::EXIT_ERROR);
-        $options = $this->commandOptions(['--sleep' => '0', '--stop-when-empty' => true]);
-        $this->consumer($channel)->daemon('rabbitmq', 'a', $options);
+        $this->assertStops($this->consumer($channel), ['--queue' => 'a'], Consumer::EXIT_ERROR);
+    }
+
+    private function assertStops(Consumer $worker, array $input, int $status = Consumer::EXIT_SUCCESS): void
+    {
+        try {
+            $this->execute($worker, $input);
+            $this->fail('Expected the worker to stop.');
+        } catch (RuntimeException $exception) {
+            $this->assertSame('Worker stopped', $exception->getMessage());
+            $this->assertSame($status, $exception->getCode());
+        }
     }
 
     private function commandOptions(array $input = []): WorkerOptions
@@ -159,22 +193,32 @@ class ConsumerTest extends TestCase
 
                 return 0;
             });
-        $command = new ConsumeCommand($worker, $this->app['cache.store']);
-        $command->setLaravel($this->app);
-        (new CommandTester($command))->execute(['--queue' => '0'] + $input);
+        $this->execute($worker, ['--queue' => '0'] + $input);
 
         return $result;
     }
 
+    private function execute(Consumer $worker, array $input): void
+    {
+        $command = new ConsumeCommand($worker, $this->app['cache.store']);
+        $command->setLaravel($this->app);
+        (new CommandTester($command))->execute($input);
+    }
+
     private function consumer(AMQPChannel $channel): Consumer
     {
-        $queue = $this->createMock(RabbitMQQueue::class);
+        $queue = $this->createPartialMock(RabbitMQQueue::class, ['getChannel', 'getJobClass']);
+        $queue->setContainer($this->app);
+        $queue->setConnectionName('rabbitmq');
         $queue->method('getChannel')->willReturn($channel);
         $queue->method('getJobClass')->willReturn(RabbitMQJob::class);
         $manager = $this->createMock(Factory::class);
         $manager->method('connection')->with('rabbitmq')->willReturn($queue);
 
-        return new class($manager, $this->app['events'], $this->createMock(ExceptionHandler::class), static function () {
+        $exceptions = $this->createMock(ExceptionHandler::class);
+        $exceptions->expects($this->never())->method('report');
+
+        return new class($manager, $this->app['events'], $exceptions, static function () {
             return false;
         }) extends Consumer {
             public $queues = [];
@@ -187,6 +231,13 @@ class ConsumerTest extends TestCase
             protected function runJob($job, $connectionName, LaravelWorkerOptions $options)
             {
                 $this->queues[] = $job->getQueue();
+            }
+
+            public function sleep($seconds)
+            {
+                if ($seconds !== 0) {
+                    throw new LogicException('Unexpected worker sleep');
+                }
             }
 
             public function stop($status = 0)

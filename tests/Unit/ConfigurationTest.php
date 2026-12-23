@@ -2,8 +2,13 @@
 
 namespace Jiannei\LaravelRabbitMQ\Tests\Unit;
 
+use Illuminate\Config\Repository;
+use Illuminate\Container\Container;
+use Illuminate\Events\Dispatcher;
 use Illuminate\Queue\Events\WorkerStopping;
+use Illuminate\Queue\QueueManager;
 use InvalidArgumentException;
+use Jiannei\LaravelRabbitMQ\Providers\LaravelServiceProvider;
 use Jiannei\LaravelRabbitMQ\Queue\Connection\ConnectionConfigFactory;
 use Jiannei\LaravelRabbitMQ\Queue\Connectors\RabbitMQConnector;
 use Jiannei\LaravelRabbitMQ\Queue\QueueConfigFactory;
@@ -46,6 +51,31 @@ class ConfigurationTest extends TestCase
         $this->assertFalse($config['options']['prioritize_delayed']);
     }
 
+    public function testCachedQueueConfigurationResolvesTheSameNamedConnections(): void
+    {
+        // Boot a second manager with the configuration snapshot produced by the first boot.
+        $cached = new class extends Container {
+            public function configurationIsCached(): bool
+            {
+                return true;
+            }
+        };
+        $cached['config'] = new Repository(['queue' => config('queue')]);
+        $cached['events'] = new Dispatcher($cached);
+        $cached['queue'] = new QueueManager($cached);
+        (new LaravelServiceProvider($cached))->boot();
+
+        foreach (['rabbitmq', 'orders', 'shared'] as $name) {
+            $config = $cached['config']->get("queue.connections.{$name}");
+            $this->assertSame(config("queue.connections.{$name}"), $config);
+            $this->assertSame($config, RabbitMQConnector::normalize($config));
+            $queue = $cached['queue']->connection($name);
+            $this->assertInstanceOf(RabbitMQQueue::class, $queue);
+            $this->assertSame($name, $queue->getConnectionName());
+            $this->assertSame($this->app['queue']->connection($name)->getQueue(), $queue->getQueue());
+        }
+    }
+
     public function testLegacyOptionsOverrideFlatDefaults(): void
     {
         $config = RabbitMQConnector::normalize([
@@ -73,6 +103,45 @@ class ConfigurationTest extends TestCase
         $this->assertTrue($options->isDispatchAfterCommit());
         $this->assertSame(7, $options->getMaxPriority());
         $this->assertSame('invoices', $options->getExchange());
+    }
+
+    /** @dataProvider afterCommitConfigurations */
+    public function testAfterCommitIsRejectedWhenResolvingTheConnection(array $config): void
+    {
+        config(['queue.connections.billing' => ['driver' => 'rabbitmq'] + $config]);
+
+        $this->assertInstanceOf(RabbitMQQueue::class, $this->app['queue']->connection('orders'));
+        $this->expectException(InvalidArgumentException::class);
+        $this->expectExceptionMessage('after_commit');
+        $this->app['queue']->connection('billing');
+    }
+
+    public function afterCommitConfigurations(): array
+    {
+        return [
+            'connection' => [['after_commit' => true]],
+            'options' => [['options' => ['after_commit' => 'true']]],
+            'legacy queue options' => [['options' => ['queue' => ['after_commit' => 1]]]],
+        ];
+    }
+
+    public function testConfirmsAreEnabledByDefaultAndZeroRemainsAnExplicitOptOut(): void
+    {
+        $this->assertSame(2.0, QueueConfigFactory::make()->getPublishConfirmTimeout());
+        $this->assertSame((float) env('RABBITMQ_PUBLISH_CONFIRM_TIMEOUT', 2), (float) config('queue.connections.rabbitmq.options.publish_confirm_timeout'));
+        $this->assertSame(0.0, QueueConfigFactory::make(['publish_confirm_timeout' => '0'])->getPublishConfirmTimeout());
+    }
+
+    public function testDefaultExchangeRejectsARoutingTemplateThatWouldChangeTheQueueName(): void
+    {
+        $this->expectException(InvalidArgumentException::class);
+        $this->expectExceptionMessage('exchange_routing_key');
+        new RabbitMQQueue(['exchange_routing_key' => 'jobs.%s'], []);
+    }
+
+    public function testDisabledAfterCommitIsAccepted(): void
+    {
+        $this->assertInstanceOf(RabbitMQQueue::class, (new RabbitMQConnector())->connect(['after_commit' => 'false']));
     }
 
     public function testHostSelectionIsDeferredAndKeepsEachBrokersSettingsTogether(): void

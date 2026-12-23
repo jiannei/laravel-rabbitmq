@@ -29,7 +29,8 @@
         }
     },
     "scripts": {
-        "test": "vendor/bin/phpunit"
+        "test": "vendor/bin/phpunit",
+        "test:laradock": "@php tests/Integration/laradock.php"
     },
 
     "extra": {
