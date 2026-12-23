@@ -2,13 +2,11 @@
 
 namespace Jiannei\LaravelRabbitMQ\Console\Commands;
 
-use Exception;
-use Illuminate\Console\Command;
-use Jiannei\LaravelRabbitMQ\Queue\Connectors\RabbitMQConnector;
+use Jiannei\LaravelRabbitMQ\Queue\RabbitMQQueue;
 
-class QueueBindCommand extends Command
+class QueueBindCommand extends TopologyCommand
 {
-    protected $signature = 'rabbitmq:queue-bind                          
+    protected $signature = 'rabbitmq:queue-bind
                            {queue}
                            {exchange}
                            {connection=rabbitmq : The name of the queue connection to use}
@@ -16,15 +14,8 @@ class QueueBindCommand extends Command
 
     protected $description = 'Bind queue to exchange';
 
-    /**
-     * @throws Exception
-     */
-    public function handle(RabbitMQConnector $connector): void
+    protected function executeOn(RabbitMQQueue $queue): void
     {
-        $config = $this->laravel['config']->get('queue.connections.'.$this->argument('connection'));
-
-        $queue = $connector->connect($config);
-
         $queue->bindQueue(
             $this->argument('queue'),
             $this->argument('exchange'),

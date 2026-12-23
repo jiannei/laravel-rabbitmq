@@ -2,30 +2,24 @@
 
 namespace Jiannei\LaravelRabbitMQ\Console\Commands;
 
-use Exception;
-use Illuminate\Console\Command;
-use Jiannei\LaravelRabbitMQ\Queue\Connectors\RabbitMQConnector;
+use Jiannei\LaravelRabbitMQ\Queue\RabbitMQQueue;
 
-class QueueDeleteCommand extends Command
+class QueueDeleteCommand extends TopologyCommand
 {
+    protected $destructive = true;
+
     protected $signature = 'rabbitmq:queue-delete
                            {name : The name of the queue to delete}
                            {connection=rabbitmq : The name of the queue connection to use}
                            {--unused=0 : Check if queue has no consumers}
-                           {--empty=0 : Check if queue is empty}';
+                           {--empty=0 : Check if queue is empty}
+                           {--force : Force the operation to run when in production}';
 
     protected $description = 'Delete queue';
 
-    /**
-     * @throws Exception
-     */
-    public function handle(RabbitMQConnector $connector): void
+    protected function executeOn(RabbitMQQueue $queue): void
     {
-        $config = $this->laravel['config']->get('queue.connections.'.$this->argument('connection'));
-
-        $queue = $connector->connect($config);
-
-        if (! $queue->isQueueExists($this->argument('name'))) {
+        if (! $queue->queueExists($this->argument('name'))) {
             $this->warn('Queue does not exist.');
 
             return;

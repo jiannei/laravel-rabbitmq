@@ -2,11 +2,9 @@
 
 namespace Jiannei\LaravelRabbitMQ\Console\Commands;
 
-use Exception;
-use Illuminate\Console\Command;
-use Jiannei\LaravelRabbitMQ\Queue\Connectors\RabbitMQConnector;
+use Jiannei\LaravelRabbitMQ\Queue\RabbitMQQueue;
 
-class ExchangeDeclareCommand extends Command
+class ExchangeDeclareCommand extends TopologyCommand
 {
     protected $signature = 'rabbitmq:exchange-declare
                             {name : The name of the exchange to declare}
@@ -17,16 +15,9 @@ class ExchangeDeclareCommand extends Command
 
     protected $description = 'Declare exchange';
 
-    /**
-     * @throws Exception
-     */
-    public function handle(RabbitMQConnector $connector): void
+    protected function executeOn(RabbitMQQueue $queue): void
     {
-        $config = $this->laravel['config']->get('queue.connections.'.$this->argument('connection'));
-
-        $queue = $connector->connect($config);
-
-        if ($queue->isExchangeExists($this->argument('name'))) {
+        if ($queue->exchangeExists($this->argument('name'))) {
             $this->warn('Exchange already exists.');
 
             return;

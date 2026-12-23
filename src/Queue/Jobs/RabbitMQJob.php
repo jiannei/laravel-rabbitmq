@@ -2,14 +2,16 @@
 
 namespace Jiannei\LaravelRabbitMQ\Queue\Jobs;
 
+use Exception;
 use Illuminate\Container\Container;
+use Illuminate\Contracts\Debug\ExceptionHandler;
 use Illuminate\Contracts\Queue\Job as JobContract;
 use Illuminate\Queue\Jobs\Job;
 use Illuminate\Support\Arr;
 use Jiannei\LaravelRabbitMQ\Queue\RabbitMQQueue;
-use PhpAmqpLib\Exception\AMQPProtocolChannelException;
 use PhpAmqpLib\Message\AMQPMessage;
 use PhpAmqpLib\Wire\AMQPTable;
+use Symfony\Component\Debug\Exception\FatalThrowableError;
 use Throwable;
 
 class RabbitMQJob extends Job implements JobContract
@@ -71,25 +73,29 @@ class RabbitMQJob extends Job implements JobContract
      */
     public function attempts(): int
     {
-        if (!$data = $this->getRabbitMQMessageHeaders()) {
+        if (! $headers = $this->getRabbitMQMessageHeaders()) {
             return 1;
         }
 
-        $laravelAttempts = (int) Arr::get($data, 'laravel.attempts', 0);
+        $laravelAttempts = $this->attemptCount(Arr::get($headers, 'laravel.attempts'));
+        $redeliveries = $this->message->isRedelivered() === true
+            ? $this->attemptCount($headers['x-delivery-count'] ?? null)
+            : 0;
 
-        return $laravelAttempts + 1;
-    }
-
-    /**
-     * {@inheritdoc}
-     */
-    public function markAsFailed(): void
-    {
-        if (! $this->hasFailed() && ! $this->isDeletedOrReleased()) {
-            $this->rabbitmq->reject($this);
+        // Leave room for the current delivery without promoting the sum to a float.
+        if ($laravelAttempts >= PHP_INT_MAX - $redeliveries) {
+            return PHP_INT_MAX;
         }
 
-        parent::markAsFailed();
+        return $laravelAttempts + $redeliveries + 1;
+    }
+
+    public function fail($e = null): void
+    {
+        // The worker may call fail() after an explicit release threw and requeued the delivery.
+        if (! $this->isReleased()) {
+            parent::fail($e);
+        }
     }
 
     /**
@@ -103,7 +109,9 @@ class RabbitMQJob extends Job implements JobContract
 
         parent::delete();
 
-        if (! $this->hasFailed()) {
+        if ($this->hasFailed()) {
+            $this->rejectSafely(false);
+        } else {
             $this->rabbitmq->ack($this);
         }
     }
@@ -113,7 +121,7 @@ class RabbitMQJob extends Job implements JobContract
      *
      * @param  int  $delay
      *
-     * @throws AMQPProtocolChannelException
+     * @throws Throwable
      */
     public function release($delay = 0): void
     {
@@ -130,7 +138,8 @@ class RabbitMQJob extends Job implements JobContract
             $this->rabbitmq->laterRaw($delay, $this->message->getBody(), $this->queue, $this->attempts());
         } catch (Throwable $exception) {
             // Do not leave a delivery occupying a prefetch slot when republishing fails.
-            $this->rabbitmq->reject($this, true);
+            $this->rejectSafely(true);
+
             throw $exception;
         }
 
@@ -159,10 +168,34 @@ class RabbitMQJob extends Job implements JobContract
     protected function getRabbitMQMessageHeaders(): ?array
     {
         /** @var AMQPTable|null $headers */
-        if (!$headers = Arr::get($this->message->get_properties(), 'application_headers')) {
+        if (! $headers = Arr::get($this->message->get_properties(), 'application_headers')) {
             return null;
         }
 
         return $headers->getNativeData();
+    }
+
+    private function attemptCount($value): int
+    {
+        if (is_string($value) && ctype_digit($value)) {
+            $value = filter_var(ltrim($value, '0'), FILTER_VALIDATE_INT);
+        }
+
+        return is_int($value) && $value >= 0 ? $value : 0;
+    }
+
+    private function rejectSafely(bool $requeue): void
+    {
+        try {
+            $this->rabbitmq->reject($this, $requeue);
+        } catch (Throwable $exception) {
+            try {
+                $this->resolve(ExceptionHandler::class)->report(
+                    $exception instanceof Exception ? $exception : new FatalThrowableError($exception)
+                );
+            } catch (Throwable $reportingException) {
+                // A broken reporter must not interrupt Job::fail() or mask a publish exception.
+            }
+        }
     }
 }

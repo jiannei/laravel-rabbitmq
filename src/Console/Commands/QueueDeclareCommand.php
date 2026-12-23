@@ -2,46 +2,41 @@
 
 namespace Jiannei\LaravelRabbitMQ\Console\Commands;
 
-use Exception;
-use Illuminate\Console\Command;
-use Jiannei\LaravelRabbitMQ\Queue\Connectors\RabbitMQConnector;
+use InvalidArgumentException;
+use Jiannei\LaravelRabbitMQ\Queue\RabbitMQQueue;
 
-class QueueDeclareCommand extends Command
+class QueueDeclareCommand extends TopologyCommand
 {
     protected $signature = 'rabbitmq:queue-declare
                            {name : The name of the queue to declare}
                            {connection=rabbitmq : The name of the queue connection to use}
-                           {--max-priority=0}
+                           {--max-priority= : Override the classic queue priority limit (0 disables it)}
                            {--durable=1}
                            {--auto-delete=0}
-                           {--quorum=0}';
+                           {--quorum= : Override the queue type (1 for quorum, 0 for classic)}';
 
     protected $description = 'Declare queue';
 
-    /**
-     * @throws Exception
-     */
-    public function handle(RabbitMQConnector $connector): void
+    protected function executeOn(RabbitMQQueue $queue): void
     {
-        $config = $this->laravel['config']->get('queue.connections.'.$this->argument('connection'));
-
-        $queue = $connector->connect($config);
-
-        if ($queue->isQueueExists($this->argument('name'))) {
-            $this->warn('Queue already exists.');
-
-            return;
-        }
-
         $arguments = [];
 
-        $maxPriority = (int) $this->option('max-priority');
-        if ($maxPriority) {
-            $arguments['x-max-priority'] = $maxPriority;
+        if ($this->option('max-priority') !== null) {
+            $priority = filter_var($this->option('max-priority'), FILTER_VALIDATE_INT);
+            if ($priority === false || $priority < 0 || $priority > 255) {
+                throw new InvalidArgumentException('The --max-priority option must be an integer between 0 and 255.');
+            }
+
+            $arguments['x-max-priority'] = $priority;
         }
 
-        if ($this->option('quorum')) {
-            $arguments['x-queue-type'] = 'quorum';
+        if ($this->option('quorum') !== null) {
+            $quorum = filter_var($this->option('quorum'), FILTER_VALIDATE_BOOLEAN, FILTER_NULL_ON_FAILURE);
+            if ($quorum === null) {
+                throw new InvalidArgumentException('The --quorum option must be 0 or 1.');
+            }
+
+            $arguments['x-queue-type'] = $quorum ? 'quorum' : 'classic';
         }
 
         $queue->declareQueue(

@@ -31,6 +31,10 @@ class QueueConfigFactory
                 $queueConfig->setPublishConfirmTimeout($config['publish_confirm_timeout']);
             }
 
+            if (isset($config['quorum_delay_queues'])) {
+                $queueConfig->setQuorumDelayQueues($config['quorum_delay_queues']);
+            }
+
             // Feature: Working with Exchange and routing-keys
             if (isset($config['exchange'])) {
                 $queueConfig->setExchange($config['exchange']);

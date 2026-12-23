@@ -1,0 +1,15 @@
+# Merge with Laradock's docker-compose.yml, keeping its RabbitMQ build, data and backend network.
+services:
+  rabbitmq:
+    privileged: false
+    restart: unless-stopped
+    ports: !override
+      - "127.0.0.1:${RABBITMQ_NODE_HOST_PORT:-5672}:5672"
+      - "127.0.0.1:${RABBITMQ_MANAGEMENT_HTTP_HOST_PORT:-15672}:15672"
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "check_running"]
+      interval: 30s
+      timeout: 8s
+      retries: 3
+      start_period: 30s
+      start_interval: 3s

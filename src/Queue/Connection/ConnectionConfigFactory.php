@@ -26,7 +26,7 @@ class ConnectionConfigFactory
             }
 
             if ($connectionConfig->isSecure()) {
-                self::getSLLOptionsFromConfig($connectionConfig, $config);
+                self::getSSLOptionsFromConfig($connectionConfig, $config);
             }
 
             self::getHostFromConfig($connectionConfig, $config);
@@ -54,7 +54,7 @@ class ConnectionConfigFactory
         }
     }
 
-    protected static function getSLLOptionsFromConfig(AMQPConnectionConfig $connectionConfig, array $config): void
+    protected static function getSSLOptionsFromConfig(AMQPConnectionConfig $connectionConfig, array $config): void
     {
         if ($sslCaCert = Arr::get($config, 'ssl_ca_cert')) {
             $connectionConfig->setSslCaCert($sslCaCert);

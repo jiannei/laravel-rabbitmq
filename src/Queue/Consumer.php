@@ -3,13 +3,14 @@
 namespace Jiannei\LaravelRabbitMQ\Queue;
 
 use Exception;
-use Illuminate\Container\Container;
 use Illuminate\Queue\Worker;
 use Illuminate\Queue\WorkerOptions as LaravelWorkerOptions;
 use Illuminate\Support\Str;
 use PhpAmqpLib\Channel\AMQPChannel;
 use PhpAmqpLib\Exception\AMQPBasicCancelException;
+use PhpAmqpLib\Exception\AMQPExceptionInterface;
 use PhpAmqpLib\Exception\AMQPRuntimeException;
+use PhpAmqpLib\Exception\AMQPTimeoutException;
 use PhpAmqpLib\Message\AMQPMessage;
 use Throwable;
 
@@ -25,9 +26,6 @@ class Consumer extends Worker
     /** @var array */
     protected $consumerTags = [];
 
-    /** @var object|null */
-    protected $currentJob;
-
     /**
      * Listen to the given queue in a loop.
      *
@@ -41,10 +39,18 @@ class Consumer extends Worker
     public function daemon($connectionName, $queue, LaravelWorkerOptions $options): int
     {
         $queues = array_map('trim', explode(',', (string) $queue));
-        $queues = array_unique(array_filter($queues, 'strlen'));
+        $queues = array_filter($queues, 'strlen');
         if (! $queues) {
             return self::EXIT_SUCCESS;
         }
+
+        if ($options->stopWhenEmpty) {
+            // Only polling can establish that every queue is empty.
+            parent::daemon($connectionName, implode(',', $queues), $options);
+
+            return self::EXIT_SUCCESS;
+        }
+
         if ($this->supportsAsyncSignals()) {
             $this->listenForSignals();
         }
@@ -53,12 +59,13 @@ class Consumer extends Worker
 
         /** @var RabbitMQQueue $connection */
         $connection = $this->manager->connection($connectionName);
+        $connection->getJobClass();
 
         $this->consumerTags = [];
         $this->channel = $connection->getChannel();
         $this->channel->basic_qos($options->prefetchSize, $options->prefetchCount, false);
 
-        $jobClass = $connection->getJobClass();
+        $queues = array_unique($queues);
         $baseTag = $options->consumerTag ?? $this->getConsumerTag();
 
         $arguments = [];
@@ -81,25 +88,19 @@ class Consumer extends Worker
                 false,
                 false,
                 false,
-                function (AMQPMessage $message) use ($connection, $options, $connectionName, $queueName, $jobClass): void {
-                    $job = new $jobClass(
-                        Container::getInstance(),
-                        $connection,
-                        $message,
-                        $connectionName,
-                        $queueName
-                    );
-
-                    $this->currentJob = $job;
-
-                    if ($this->supportsAsyncSignals()) {
+                function (AMQPMessage $message) use ($connection, $options, $connectionName, $queueName): void {
+                    $job = $connection->createJob($message, $queueName);
+                    $withTimeout = $this->supportsAsyncSignals();
+                    if ($withTimeout) {
                         $this->registerTimeoutHandler($job, $options);
                     }
 
-                    $this->runJob($job, $connectionName, $options);
-
-                    if ($this->supportsAsyncSignals()) {
-                        $this->resetTimeoutHandler();
+                    try {
+                        $this->runJob($job, $connectionName, $options);
+                    } finally {
+                        if ($withTimeout) {
+                            $this->resetTimeoutHandler();
+                        }
                     }
                 },
                 null,
@@ -115,7 +116,9 @@ class Consumer extends Worker
             }
 
             try {
-                $this->channel->wait(null, true, $options->timeout);
+                $this->channel->wait(null, false, 1);
+            } catch (AMQPTimeoutException $exception) {
+                // An idle subscription still needs to check for shutdown and queue:restart.
             } catch (AMQPBasicCancelException|AMQPRuntimeException $exception) {
                 $this->exceptions->report($exception);
 
@@ -131,12 +134,7 @@ class Consumer extends Worker
                 break;
             }
 
-            if ($this->currentJob === null) {
-                $this->sleep($options->sleep);
-            }
-
-            $this->stopIfNecessary($options, $lastRestart, $this->currentJob);
-            $this->currentJob = null;
+            $this->stopIfNecessary($options, $lastRestart);
         }
 
         if (! $this->channel->is_open()) {
@@ -170,7 +168,7 @@ class Consumer extends Worker
 
             try {
                 $this->channel->basic_cancel($consumerTag, false, true);
-            } catch (AMQPRuntimeException $exception) {
+            } catch (AMQPExceptionInterface $exception) {
                 $this->exceptions->report($exception);
                 break;
             }

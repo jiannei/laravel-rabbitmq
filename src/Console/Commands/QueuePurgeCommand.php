@@ -2,14 +2,11 @@
 
 namespace Jiannei\LaravelRabbitMQ\Console\Commands;
 
-use Exception;
-use Illuminate\Console\Command;
-use Illuminate\Console\ConfirmableTrait;
-use Jiannei\LaravelRabbitMQ\Queue\Connectors\RabbitMQConnector;
+use Jiannei\LaravelRabbitMQ\Queue\RabbitMQQueue;
 
-class QueuePurgeCommand extends Command
+class QueuePurgeCommand extends TopologyCommand
 {
-    use ConfirmableTrait;
+    protected $destructive = true;
 
     protected $signature = 'rabbitmq:queue-purge
                            {queue}
@@ -18,19 +15,8 @@ class QueuePurgeCommand extends Command
 
     protected $description = 'Purge all messages in queue';
 
-    /**
-     * @throws Exception
-     */
-    public function handle(RabbitMQConnector $connector): void
+    protected function executeOn(RabbitMQQueue $queue): void
     {
-        if (! $this->confirmToProceed()) {
-            return;
-        }
-
-        $config = $this->laravel['config']->get('queue.connections.'.$this->argument('connection'));
-
-        $queue = $connector->connect($config);
-
         $queue->purge($this->argument('queue'));
 
         $this->info('Queue purged successfully.');

@@ -7,6 +7,8 @@ use Jiannei\LaravelRabbitMQ\Queue\Jobs\RabbitMQJob;
 
 class QueueConfig
 {
+    public const DEFAULT_PUBLISH_CONFIRM_TIMEOUT = 2.0;
+
     protected $dispatchAfterCommit = false;
 
     protected $abstractJob = RabbitMQJob::class;
@@ -15,7 +17,9 @@ class QueueConfig
 
     protected $maxPriority = 2;
 
-    protected $publishConfirmTimeout = 0.0;
+    protected $publishConfirmTimeout = self::DEFAULT_PUBLISH_CONFIRM_TIMEOUT;
+
+    protected $quorumDelayQueues = false;
 
     protected $exchange = '';
 
@@ -120,6 +124,18 @@ class QueueConfig
         }
 
         $this->publishConfirmTimeout = (float) $timeout;
+
+        return $this;
+    }
+
+    public function usesQuorumDelayQueues(): bool
+    {
+        return $this->quorumDelayQueues;
+    }
+
+    public function setQuorumDelayQueues($enabled): QueueConfig
+    {
+        $this->quorumDelayQueues = $this->toBoolean($enabled);
 
         return $this;
     }

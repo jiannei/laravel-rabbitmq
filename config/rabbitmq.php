@@ -1,6 +1,7 @@
 <?php
 
 use Jiannei\LaravelRabbitMQ\Queue\Jobs\RabbitMQJob;
+use Jiannei\LaravelRabbitMQ\Queue\QueueConfig;
 
 return [
     'driver' => 'rabbitmq',
@@ -26,7 +27,8 @@ return [
         'heartbeat' => env('RABBITMQ_HEARTBEAT', 0),
     ],
     'options' => [
-        'publish_confirm_timeout' => env('RABBITMQ_PUBLISH_CONFIRM_TIMEOUT', 0.0),
+        'publish_confirm_timeout' => env('RABBITMQ_PUBLISH_CONFIRM_TIMEOUT', QueueConfig::DEFAULT_PUBLISH_CONFIRM_TIMEOUT),
+        'quorum_delay_queues' => env('RABBITMQ_QUORUM_DELAY_QUEUES', false),
         'job' => env('RABBITMQ_JOB', RabbitMQJob::class),
         'prioritize_delayed' => env('RABBITMQ_PRIORITIZE_DELAYED', false),
         'max_priority' => env('RABBITMQ_MAX_PRIORITY', 2),
