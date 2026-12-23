@@ -1,5 +1,14 @@
 <?php
 
+/*
+ * This file is part of the jiannei/laravel-rabbitmq.
+ *
+ * (c) jiannei <longjian.huang@foxmail.com>
+ *
+ * This source file is subject to the MIT license that is bundled
+ * with this source code in the file LICENSE.
+ */
+
 namespace Jiannei\LaravelRabbitMQ\Tests\Recovery;
 
 use Illuminate\Support\Facades\Artisan;
@@ -7,12 +16,9 @@ use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\File;
 use Illuminate\Support\Facades\Queue;
 use Illuminate\Support\Str;
-
 use Jiannei\LaravelRabbitMQ\Tests\Jobs\ExampleJob;
 use Jiannei\LaravelRabbitMQ\Tests\TestCase;
-
 use PhpAmqpLib\Exception\AMQPTimeoutException;
-
 use Symfony\Component\Process\Process;
 
 class RecoveryTest extends TestCase

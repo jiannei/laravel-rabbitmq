@@ -1,5 +1,14 @@
 <?php
 
+/*
+ * This file is part of the jiannei/laravel-rabbitmq.
+ *
+ * (c) jiannei <longjian.huang@foxmail.com>
+ *
+ * This source file is subject to the MIT license that is bundled
+ * with this source code in the file LICENSE.
+ */
+
 namespace Jiannei\LaravelRabbitMQ\Queue;
 
 use Exception;
@@ -259,7 +268,7 @@ class RabbitMQQueue extends Queue implements QueueContract
             $this->topology->forgetQueue($queue);
 
             return null;
-        } catch (AMQPChannelClosedException | AMQPConnectionClosedException $exception) {
+        } catch (AMQPChannelClosedException|AMQPConnectionClosedException $exception) {
             if (! Failover::isTransportFailure($exception)) {
                 throw $exception;
             }

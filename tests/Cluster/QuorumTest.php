@@ -1,5 +1,14 @@
 <?php
 
+/*
+ * This file is part of the jiannei/laravel-rabbitmq.
+ *
+ * (c) jiannei <longjian.huang@foxmail.com>
+ *
+ * This source file is subject to the MIT license that is bundled
+ * with this source code in the file LICENSE.
+ */
+
 namespace Jiannei\LaravelRabbitMQ\Tests\Cluster;
 
 use Illuminate\Queue\Events\JobProcessed;
@@ -89,7 +98,7 @@ class QuorumTest extends TestCase
         try {
             $this->queue->push(new ExampleJob('uncertain'), '', $name);
             $this->fail('A minority replica must not confirm a publish.');
-        } catch (AMQPTimeoutException | AMQPRuntimeException $exception) {
+        } catch (AMQPTimeoutException|AMQPRuntimeException $exception) {
             fwrite(STDERR, 'Minority publish: '.get_class($exception)."\n");
             $this->assertTrue($exception instanceof AMQPTimeoutException || $exception->getMessage() === 'RabbitMQ rejected a published message.');
         } finally {
